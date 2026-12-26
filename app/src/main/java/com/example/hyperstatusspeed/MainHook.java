@@ -1,13 +1,19 @@
 package com.example.hyperstatusspeed;
 
 import android.app.KeyguardManager;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.content.res.Resources;
+import android.database.ContentObserver;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.text.Layout;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -42,6 +48,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public class MainHook implements IXposedHookLoadPackage {
     private static final String TAG = "HyperStatusSpeed: ";
     private static final String TARGET_PKG = "com.android.systemui";
+    private static final String SETTING_SHOW_NETWORK_SPEED = "status_bar_show_network_speed";
 
     private static final float BAR_LEFT_GAP_DP = 5.5f;
     private static final float BAR_WIDTH_DP = 1.3f;
@@ -62,8 +69,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final WeakHashMap<TextView, SpeedPair> SPEED_PAIRS = new WeakHashMap<>();
     private static final WeakHashMap<TextView, Boolean> NUM_VIEWS = new WeakHashMap<>();
     private static final WeakHashMap<TextView, Boolean> UNIT_VIEWS = new WeakHashMap<>();
-    private static final Set<View> SPEED_ROOTS =
-        Collections.newSetFromMap(new WeakHashMap<>());
+    private static final WeakHashMap<View, SpeedPair> SPEED_ROOT_PAIRS = new WeakHashMap<>();
     private static final WeakHashMap<TextView, ClockHolder> CLOCK_HOLDERS = new WeakHashMap<>();
     private static final Set<ViewGroup> ATTACHED_HOSTS =
         Collections.newSetFromMap(new WeakHashMap<>());
@@ -77,18 +83,24 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static volatile String latestSpeedText = "";
     private static volatile boolean speedHooked = false;
+    private static volatile boolean settingObserverRegistered = false;
+    private static volatile int cachedSettingState = -1;
+    private static volatile String settingSource = "none";
+    private static volatile boolean allReqHiddenLogged = false;
 
     private static final class SpeedPair {
         final View root;
         final TextView numView;
         final TextView unitView;
+        int requestedVis;
         String rawNum = "";
         String rawUnit = "";
 
-        SpeedPair(View root, TextView numView, TextView unitView) {
+        SpeedPair(View root, TextView numView, TextView unitView, int requestedVis) {
             this.root = root;
             this.numView = numView;
             this.unitView = unitView;
+            this.requestedVis = requestedVis;
         }
     }
 
@@ -172,7 +184,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!TARGET_PKG.equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log(TAG + "loaded v1.7 proc=" + lpparam.processName);
+        XposedBridge.log(TAG + "loaded v1.8 proc=" + lpparam.processName);
         hookLayoutInflater();
         hookViewBehavior();
         hookClockClass(lpparam.classLoader);
@@ -278,12 +290,35 @@ public class MainHook implements IXposedHookLoadPackage {
                             return;
                         }
                         int vis = (int) param.args[0];
-                        if (vis == View.GONE) {
+                        SpeedPair rootPair;
+                        boolean isUnit;
+                        synchronized (LOCK) {
+                            rootPair = SPEED_ROOT_PAIRS.get(param.thisObject);
+                            isUnit = UNIT_VIEWS.containsKey(param.thisObject);
+                        }
+                        if (rootPair == null && !isUnit) {
                             return;
                         }
-                        synchronized (LOCK) {
-                            if (SPEED_ROOTS.contains(param.thisObject) || UNIT_VIEWS.containsKey(param.thisObject)) {
-                                param.args[0] = View.GONE;
+                        int prevVis = rootPair != null ? rootPair.requestedVis : -1;
+                        if (rootPair != null) {
+                            rootPair.requestedVis = vis;
+                        }
+                        if (vis != View.GONE) {
+                            param.args[0] = View.GONE;
+                        }
+                        if (rootPair != null && prevVis != vis) {
+                            if (cachedSettingState == -1) {
+                                if (!hasAnyVisibleSpeedRoot()) {
+                                    clearSpeedData();
+                                }
+                                refreshAllOverlays();
+                            } else if (cachedSettingState == 1) {
+                                if (vis == View.VISIBLE) {
+                                    allReqHiddenLogged = false;
+                                } else if (!hasAnyVisibleSpeedRoot() && !allReqHiddenLogged) {
+                                    allReqHiddenLogged = true;
+                                    XposedBridge.log(TAG + "allSpeedRootsHidden while setting=1 src=" + settingSource);
+                                }
                             }
                         }
                     }
@@ -318,12 +353,15 @@ public class MainHook implements IXposedHookLoadPackage {
                             String raw = param.args[0] instanceof CharSequence
                                 ? param.args[0].toString()
                                 : "";
+                            forceGone(pair.root);
+                            if (!isSpeedEnabled()) {
+                                return;
+                            }
                             if (isNum) {
                                 updateRawFromNum(pair, raw);
                             } else {
                                 pair.rawUnit = formatSpeedUnit(raw);
                             }
-                            forceGone(pair.root);
                             String combined = buildCombined(pair);
                             if (!combined.isEmpty() && !combined.equals(latestSpeedText)) {
                                 latestSpeedText = combined;
@@ -352,7 +390,152 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
+    private static void ensureSettingObserver(Context ctx) {
+        if (ctx == null) {
+            return;
+        }
+        synchronized (LOCK) {
+            if (settingObserverRegistered) {
+                return;
+            }
+            settingObserverRegistered = true;
+        }
+        Context app = ctx.getApplicationContext();
+        final Context appCtx = app != null ? app : ctx;
+        int initial = readSettingState(appCtx);
+        if (initial == 0) {
+            clearSpeedData();
+        }
+        try {
+            ContentResolver cr = appCtx.getContentResolver();
+            ContentObserver obs = new ContentObserver(new Handler(Looper.getMainLooper())) {
+                @Override
+                public void onChange(boolean selfChange) {
+                    onChange(selfChange, null);
+                }
+
+                @Override
+                public void onChange(boolean selfChange, Uri uri) {
+                    int prevState = cachedSettingState;
+                    int newState = readSettingState(appCtx);
+                    if (newState != prevState) {
+                        allReqHiddenLogged = false;
+                        XposedBridge.log(TAG + "speedSettingChanged " + prevState + "->" + newState
+                            + " src=" + settingSource
+                            + " anyReqVis=" + (hasAnyVisibleSpeedRoot() ? 1 : 0));
+                    }
+                    if (newState == 0 || (newState == -1 && !hasAnyVisibleSpeedRoot())) {
+                        clearSpeedData();
+                    }
+                    refreshAllOverlays();
+                }
+            };
+            Uri sysUri = Settings.System.getUriFor(SETTING_SHOW_NETWORK_SPEED);
+            if (sysUri != null) {
+                cr.registerContentObserver(sysUri, false, obs);
+            }
+            Uri secUri = Settings.Secure.getUriFor(SETTING_SHOW_NETWORK_SPEED);
+            if (secUri != null) {
+                cr.registerContentObserver(secUri, false, obs);
+            }
+            Uri gloUri = Settings.Global.getUriFor(SETTING_SHOW_NETWORK_SPEED);
+            if (gloUri != null) {
+                cr.registerContentObserver(gloUri, false, obs);
+            }
+            XposedBridge.log(TAG + "speedSetting state=" + initial
+                + " src=" + settingSource
+                + " anyReqVis=" + (hasAnyVisibleSpeedRoot() ? 1 : 0));
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "registerSettingObserver failed: " + t);
+        }
+    }
+
+    private static int readSettingState(Context ctx) {
+        if (ctx == null) {
+            return cachedSettingState;
+        }
+        ContentResolver cr = ctx.getContentResolver();
+        if (cr == null) {
+            return cachedSettingState;
+        }
+        int val = safeGetInt(cr, "system");
+        if (val == 0 || val == 1) {
+            settingSource = "system";
+            cachedSettingState = val;
+            return val;
+        }
+        val = safeGetInt(cr, "secure");
+        if (val == 0 || val == 1) {
+            settingSource = "secure";
+            cachedSettingState = val;
+            return val;
+        }
+        val = safeGetInt(cr, "global");
+        if (val == 0 || val == 1) {
+            settingSource = "global";
+            cachedSettingState = val;
+            return val;
+        }
+        settingSource = "none";
+        cachedSettingState = -1;
+        return -1;
+    }
+
+    private static int safeGetInt(ContentResolver cr, String table) {
+        try {
+            if ("system".equals(table)) {
+                return Settings.System.getInt(cr, SETTING_SHOW_NETWORK_SPEED, -1);
+            }
+            if ("secure".equals(table)) {
+                return Settings.Secure.getInt(cr, SETTING_SHOW_NETWORK_SPEED, -1);
+            }
+            if ("global".equals(table)) {
+                return Settings.Global.getInt(cr, SETTING_SHOW_NETWORK_SPEED, -1);
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1;
+    }
+
+    private static boolean hasAnyVisibleSpeedRoot() {
+        synchronized (LOCK) {
+            if (SPEED_ROOT_PAIRS.isEmpty()) {
+                return false;
+            }
+            for (SpeedPair p : SPEED_ROOT_PAIRS.values()) {
+                if (p != null && p.requestedVis == View.VISIBLE) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    private static boolean isSpeedEnabled() {
+        int state = cachedSettingState;
+        if (state == 0) {
+            return false;
+        }
+        if (state == 1) {
+            return true;
+        }
+        return hasAnyVisibleSpeedRoot();
+    }
+
+    private static void clearSpeedData() {
+        latestSpeedText = "";
+        synchronized (LOCK) {
+            for (SpeedPair p : SPEED_ROOT_PAIRS.values()) {
+                if (p != null) {
+                    p.rawNum = "";
+                    p.rawUnit = "";
+                }
+            }
+        }
+    }
+
     private static void configureSpeedTree(final View root) {
+        ensureSettingObserver(root.getContext());
         List<TextView> textViews = new ArrayList<>();
         collectTextViews(root, textViews);
         if (textViews.isEmpty()) {
@@ -385,20 +568,9 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
 
-        final SpeedPair pair = new SpeedPair(root, numView, unitView);
-        CharSequence curNum = numView.getText();
-        if (curNum != null && curNum.length() > 0) {
-            updateRawFromNum(pair, curNum.toString());
-        }
-        if (unitView != null) {
-            CharSequence curUnit = unitView.getText();
-            if (curUnit != null && curUnit.length() > 0) {
-                pair.rawUnit = formatSpeedUnit(curUnit.toString());
-            }
-        }
-
+        final SpeedPair pair = new SpeedPair(root, numView, unitView, root.getVisibility());
         synchronized (LOCK) {
-            SPEED_ROOTS.add(root);
+            SPEED_ROOT_PAIRS.put(root, pair);
             SPEED_PAIRS.put(numView, pair);
             NUM_VIEWS.put(numView, Boolean.TRUE);
             if (unitView != null) {
@@ -407,14 +579,30 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
 
+        if (isSpeedEnabled()) {
+            CharSequence curNum = numView.getText();
+            if (curNum != null && curNum.length() > 0) {
+                updateRawFromNum(pair, curNum.toString());
+            }
+            if (unitView != null) {
+                CharSequence curUnit = unitView.getText();
+                if (curUnit != null && curUnit.length() > 0) {
+                    pair.rawUnit = formatSpeedUnit(curUnit.toString());
+                }
+            }
+        }
+
         speedHooked = true;
         forceGone(root);
-        String combined = buildCombined(pair);
-        if (!combined.isEmpty()) {
-            latestSpeedText = combined;
-            refreshAllOverlays();
+        if (isSpeedEnabled()) {
+            String combined = buildCombined(pair);
+            if (!combined.isEmpty()) {
+                latestSpeedText = combined;
+            }
         }
-        XposedBridge.log(TAG + "registered speed root=" + root.getClass().getSimpleName());
+        refreshAllOverlays();
+        XposedBridge.log(TAG + "registered speed root=" + root.getClass().getSimpleName()
+            + " reqVis=" + pair.requestedVis);
     }
 
     private static boolean isClockCandidate(TextView tv) {
@@ -433,6 +621,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!isClockCandidate(tv)) {
             return null;
         }
+        ensureSettingObserver(tv.getContext());
         final ClockHolder holder;
         boolean isNew = false;
         synchronized (LOCK) {
@@ -673,6 +862,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         boolean shouldShow = speedHooked
+            && isSpeedEnabled()
             && latestSpeedText != null
             && !latestSpeedText.isEmpty()
             && !isKeyguardLocked(holder)
@@ -686,6 +876,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         if (!shouldShow) {
+            holder.lastRenderKey = "";
             setSpeedVisibility(speedView, View.GONE);
             return;
         }
@@ -1175,7 +1366,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         boolean isSpeedRoot;
         synchronized (LOCK) {
-            isSpeedRoot = SPEED_ROOTS.contains(v);
+            isSpeedRoot = SPEED_ROOT_PAIRS.containsKey(v);
         }
         if (isSpeedRoot) {
             return;
