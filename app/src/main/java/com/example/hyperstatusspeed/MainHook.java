@@ -1,20 +1,20 @@
 package com.example.hyperstatusspeed;
 
+import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.res.Resources;
-import android.graphics.Typeface;
-import android.util.TypedValue;
-import android.view.Gravity;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.RelativeSizeSpan;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.FrameLayout;
-import android.widget.LinearLayout;
-import android.widget.RelativeLayout;
 import android.widget.TextView;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
@@ -28,9 +28,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public class MainHook implements IXposedHookLoadPackage {
     private static final String TAG = "HyperStatusSpeed: ";
     private static final String TARGET_PKG = "com.android.systemui";
-    private static final float SPEED_TEXT_SIZE_DP = 13.5f;
-    private static final float RIGHT_GAP_DP = 4.0f;
-    private static final int SPEED_FONT_WEIGHT = 400;
+    private static final String SEP = " | ";
 
     private static final Pattern NUM_PATTERN = Pattern.compile("^\\s*([0-9]+(?:\\.[0-9]+)?)\\s*$");
     private static final Pattern COMBINED_PATTERN = Pattern.compile(
@@ -42,10 +40,18 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final WeakHashMap<TextView, SpeedPair> SPEED_PAIRS = new WeakHashMap<>();
     private static final WeakHashMap<TextView, Boolean> NUM_VIEWS = new WeakHashMap<>();
     private static final WeakHashMap<TextView, Boolean> UNIT_VIEWS = new WeakHashMap<>();
+    private static final Set<View> SPEED_ROOTS =
+        Collections.newSetFromMap(new WeakHashMap<>());
+    private static final Set<TextView> CLOCK_VIEWS =
+        Collections.newSetFromMap(new WeakHashMap<>());
+    private static final WeakHashMap<TextView, String> CLOCK_BASE_TEXT = new WeakHashMap<>();
     private static final ConcurrentHashMap<Integer, String> ENTRY_NAME_CACHE = new ConcurrentHashMap<>();
 
     private static final ThreadLocal<Boolean> INTERNAL_UPDATE =
         ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    private static volatile String latestSpeedText = "";
+    private static volatile boolean speedHooked = false;
 
     private static final class SpeedPair {
         final View root;
@@ -66,80 +72,37 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!TARGET_PKG.equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log(TAG + "loaded v1.2 proc=" + lpparam.processName);
-        hookResources();
+        XposedBridge.log(TAG + "loaded v1.3 proc=" + lpparam.processName);
         hookLayoutInflater();
         hookViewBehavior();
+        hookClockClass(lpparam.classLoader);
     }
 
-    private void hookResources() {
-        try {
-            XposedHelpers.findAndHookMethod(
-                Resources.class,
-                "getString",
-                int.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
-                        int id = (int) param.args[0];
-                        String entry = cachedEntryName((Resources) param.thisObject, id);
-                        if (entry.isEmpty()) {
-                            return;
-                        }
-                        switch (entry) {
-                            case "kilobyte_per_second":
-                                param.setResult("K");
-                                break;
-                            case "megabyte_per_second":
-                                param.setResult("M");
-                                break;
-                            case "gigabyte_per_second":
-                                param.setResult("G");
-                                break;
-                            case "byte_per_second":
-                                param.setResult("B");
-                                break;
-                            default:
-                                break;
-                        }
-                    }
-                }
-            );
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "hook getString failed: " + t);
-        }
-
-        String[] dimenMethods = new String[] {
-            "getDimension",
-            "getDimensionPixelSize",
-            "getDimensionPixelOffset"
+    private void hookClockClass(ClassLoader cl) {
+        String[] clockClasses = new String[] {
+            "com.android.systemui.statusbar.policy.Clock",
+            "com.android.systemui.statusbar.views.MiuiClock"
         };
-        for (final String methodName : dimenMethods) {
+        for (final String clsName : clockClasses) {
             try {
-                XposedHelpers.findAndHookMethod(
-                    Resources.class,
-                    methodName,
-                    int.class,
+                Class<?> cls = XposedHelpers.findClassIfExists(clsName, cl);
+                if (cls == null) {
+                    continue;
+                }
+                XposedBridge.hookAllMethods(
+                    cls,
+                    "onAttachedToWindow",
                     new XC_MethodHook() {
                         @Override
                         protected void afterHookedMethod(MethodHookParam param) {
-                            int id = (int) param.args[0];
-                            Resources res = (Resources) param.thisObject;
-                            String entry = cachedEntryName(res, id);
-                            if ("status_bar_network_speed_size".equals(entry)
-                                || "status_bar_network_speed_unit_size".equals(entry)) {
-                                float px = dpToPxFloat(res, SPEED_TEXT_SIZE_DP);
-                                if ("getDimension".equals(methodName)) {
-                                    param.setResult(px);
-                                } else {
-                                    param.setResult(Math.round(px));
-                                }
+                            if (param.thisObject instanceof TextView) {
+                                tryRegisterClock((TextView) param.thisObject);
                             }
                         }
                     }
                 );
             } catch (Throwable t) {
-                XposedBridge.log(TAG + "hook " + methodName + " failed: " + t);
+                XposedBridge.log(TAG + "hookClockClass " + clsName + " failed: " + t);
             }
         }
     }
@@ -214,15 +177,12 @@ public class MainHook implements IXposedHookLoadPackage {
                         if (Boolean.TRUE.equals(INTERNAL_UPDATE.get())) {
                             return;
                         }
-                        if (!(param.thisObject instanceof TextView)) {
-                            return;
-                        }
                         int vis = (int) param.args[0];
                         if (vis == View.GONE) {
                             return;
                         }
                         synchronized (LOCK) {
-                            if (UNIT_VIEWS.containsKey(param.thisObject)) {
+                            if (SPEED_ROOTS.contains(param.thisObject) || UNIT_VIEWS.containsKey(param.thisObject)) {
                                 param.args[0] = View.GONE;
                             }
                         }
@@ -246,103 +206,59 @@ public class MainHook implements IXposedHookLoadPackage {
                             return;
                         }
                         TextView tv = (TextView) param.thisObject;
+                        String raw = param.args[0] instanceof CharSequence
+                            ? param.args[0].toString()
+                            : "";
+
                         SpeedPair pair;
                         boolean isNum;
                         boolean isUnit;
+                        boolean isClock;
                         synchronized (LOCK) {
                             pair = SPEED_PAIRS.get(tv);
                             isNum = NUM_VIEWS.containsKey(tv);
                             isUnit = UNIT_VIEWS.containsKey(tv);
+                            isClock = CLOCK_VIEWS.contains(tv);
                         }
-                        if (pair == null || (!isNum && !isUnit)) {
+
+                        if (pair != null && (isNum || isUnit)) {
+                            if (isNum) {
+                                updateRawFromNum(pair, raw);
+                            } else {
+                                pair.rawUnit = formatSpeedUnit(raw);
+                            }
+                            forceGone(pair.root);
+                            String combined = buildCombined(pair);
+                            if (!combined.isEmpty()) {
+                                latestSpeedText = combined;
+                                refreshAllClocks();
+                            }
                             return;
                         }
 
-                        String raw = param.args[0] instanceof CharSequence
-                            ? param.args[0].toString()
-                            : "";
-                        if (isNum) {
-                            updateRawFromNum(pair, raw);
-                            param.args[0] = buildCombined(pair);
-                            ensureStyleIfDrifted(tv);
-                            if (pair.unitView != null) {
-                                forceGone(pair.unitView);
+                        if (!isClock && isClockCandidate(tv)) {
+                            tryRegisterClock(tv);
+                            synchronized (LOCK) {
+                                isClock = CLOCK_VIEWS.contains(tv);
                             }
-                        } else {
-                            pair.rawUnit = formatSpeedUnit(raw);
-                            param.args[0] = "";
-                            forceGone(tv);
-                            syncNumText(pair);
+                        }
+
+                        if (isClock) {
+                            String base = stripSpeedSuffix(raw);
+                            synchronized (LOCK) {
+                                CLOCK_BASE_TEXT.put(tv, base);
+                            }
+                            if (shouldShowOnClock(tv)) {
+                                param.args[0] = buildClockText(base, latestSpeedText);
+                            } else {
+                                param.args[0] = base;
+                            }
                         }
                     }
                 }
             );
         } catch (Throwable t) {
             XposedBridge.log(TAG + "hook setText failed: " + t);
-        }
-
-        XC_MethodHook typefaceHook = new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                if (Boolean.TRUE.equals(INTERNAL_UPDATE.get())) {
-                    return;
-                }
-                if (!isNumView(param.thisObject)) {
-                    return;
-                }
-                Typeface tf = (Typeface) param.args[0];
-                param.args[0] = buildNormalTypeface(tf);
-                if (param.args.length >= 2) {
-                    param.args[1] = Typeface.NORMAL;
-                }
-            }
-        };
-        try {
-            XposedHelpers.findAndHookMethod(TextView.class, "setTypeface", Typeface.class, typefaceHook);
-            XposedHelpers.findAndHookMethod(TextView.class, "setTypeface", Typeface.class, int.class, typefaceHook);
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "hook setTypeface failed: " + t);
-        }
-
-        try {
-            XposedHelpers.findAndHookMethod(
-                TextView.class,
-                "setTextSize",
-                int.class,
-                float.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        if (Boolean.TRUE.equals(INTERNAL_UPDATE.get())) {
-                            return;
-                        }
-                        if (isNumView(param.thisObject)) {
-                            param.args[0] = TypedValue.COMPLEX_UNIT_DIP;
-                            param.args[1] = SPEED_TEXT_SIZE_DP;
-                        }
-                    }
-                }
-            );
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "hook setTextSize failed: " + t);
-        }
-
-        XC_MethodHook textAppearanceHook = new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                if (Boolean.TRUE.equals(INTERNAL_UPDATE.get())) {
-                    return;
-                }
-                if (isNumView(param.thisObject)) {
-                    applyNumStyle((TextView) param.thisObject);
-                }
-            }
-        };
-        try {
-            XposedHelpers.findAndHookMethod(TextView.class, "setTextAppearance", int.class, textAppearanceHook);
-            XposedHelpers.findAndHookMethod(TextView.class, "setTextAppearance", Context.class, int.class, textAppearanceHook);
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "hook setTextAppearance failed: " + t);
         }
     }
 
@@ -392,6 +308,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         synchronized (LOCK) {
+            SPEED_ROOTS.add(root);
             SPEED_PAIRS.put(numView, pair);
             NUM_VIEWS.put(numView, Boolean.TRUE);
             if (unitView != null) {
@@ -400,36 +317,122 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
 
-        normalizeLayout(root, numView, unitView);
-        applyNumStyle(numView);
-        if (unitView != null) {
-            forceGone(unitView);
-            clearText(unitView);
+        speedHooked = true;
+        forceGone(root);
+        String combined = buildCombined(pair);
+        if (!combined.isEmpty()) {
+            latestSpeedText = combined;
+            refreshAllClocks();
         }
-        syncNumText(pair);
+        XposedBridge.log(TAG + "registered speed root=" + root.getClass().getSimpleName());
+    }
 
-        final TextView finalNum = numView;
-        final TextView finalUnit = unitView;
-        root.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            @Override
-            public void onViewAttachedToWindow(View v) {
-                normalizeLayout(v, finalNum, finalUnit);
-                applyNumStyle(finalNum);
-                if (finalUnit != null) {
-                    forceGone(finalUnit);
-                }
-            }
+    private static boolean isClockCandidate(TextView tv) {
+        if (tv == null) {
+            return false;
+        }
+        String entry = cachedEntryName(tv.getResources(), tv.getId());
+        if (!"clock".equals(entry)) {
+            return false;
+        }
+        String cls = tv.getClass().getName();
+        return cls.contains("Clock");
+    }
 
-            @Override
-            public void onViewDetachedFromWindow(View v) {
+    private static void tryRegisterClock(TextView tv) {
+        if (!isClockCandidate(tv)) {
+            return;
+        }
+        synchronized (LOCK) {
+            if (CLOCK_VIEWS.contains(tv)) {
+                return;
             }
-        });
+            CLOCK_VIEWS.add(tv);
+            CharSequence cur = tv.getText();
+            if (cur != null) {
+                CLOCK_BASE_TEXT.put(tv, stripSpeedSuffix(cur.toString()));
+            }
+        }
+        XposedBridge.log(TAG + "registered clock=" + tv.getClass().getName() + " id=" + cachedEntryName(tv.getResources(), tv.getId()));
+    }
 
-        root.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            if (top != oldTop || bottom != oldBottom) {
-                normalizeLayout(v, finalNum, finalUnit);
+    private static boolean shouldShowOnClock(TextView tv) {
+        if (!speedHooked || latestSpeedText == null || latestSpeedText.isEmpty()) {
+            return false;
+        }
+        try {
+            KeyguardManager km = (KeyguardManager) tv.getContext().getSystemService(Context.KEYGUARD_SERVICE);
+            if (km != null && km.isKeyguardLocked()) {
+                return false;
             }
-        });
+        } catch (Throwable ignored) {
+        }
+        return true;
+    }
+
+    private static void refreshAllClocks() {
+        List<TextView> clocks;
+        synchronized (LOCK) {
+            clocks = new ArrayList<>(CLOCK_VIEWS);
+        }
+        for (TextView tv : clocks) {
+            if (tv == null || !tv.isAttachedToWindow()) {
+                continue;
+            }
+            tv.post(() -> updateSingleClock(tv));
+        }
+    }
+
+    private static void updateSingleClock(TextView tv) {
+        String base;
+        synchronized (LOCK) {
+            base = CLOCK_BASE_TEXT.get(tv);
+        }
+        if (base == null || base.isEmpty()) {
+            CharSequence cur = tv.getText();
+            base = cur != null ? stripSpeedSuffix(cur.toString()) : "";
+            if (base.isEmpty()) {
+                return;
+            }
+            synchronized (LOCK) {
+                CLOCK_BASE_TEXT.put(tv, base);
+            }
+        }
+
+        CharSequence target = shouldShowOnClock(tv)
+            ? buildClockText(base, latestSpeedText)
+            : base;
+
+        Boolean prev = INTERNAL_UPDATE.get();
+        INTERNAL_UPDATE.set(Boolean.TRUE);
+        try {
+            tv.setText(target);
+        } finally {
+            INTERNAL_UPDATE.set(prev);
+        }
+    }
+
+    private static CharSequence buildClockText(String base, String speed) {
+        if (base == null || base.isEmpty() || speed == null || speed.isEmpty()) {
+            return base != null ? base : "";
+        }
+        SpannableStringBuilder ssb = new SpannableStringBuilder();
+        ssb.append(base);
+        int sepStart = ssb.length();
+        ssb.append(SEP);
+        ssb.setSpan(new RelativeSizeSpan(0.82f), sepStart, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        int speedStart = ssb.length();
+        ssb.append(speed);
+        ssb.setSpan(new RelativeSizeSpan(0.92f), speedStart, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return ssb;
+    }
+
+    private static String stripSpeedSuffix(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        int idx = raw.indexOf(SEP);
+        return idx >= 0 ? raw.substring(0, idx) : raw;
     }
 
     private static void collectTextViews(View view, List<TextView> out) {
@@ -444,167 +447,14 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    private static void normalizeLayout(View root, TextView numView, TextView unitView) {
-        Boolean prev = INTERNAL_UPDATE.get();
-        INTERNAL_UPDATE.set(Boolean.TRUE);
-        try {
-            View cur = numView;
-            while (cur != null) {
-                if (cur instanceof ViewGroup) {
-                    ViewGroup vg = (ViewGroup) cur;
-                    vg.setClipChildren(false);
-                    vg.setClipToPadding(false);
-                    if (cur != root && vg instanceof FrameLayout) {
-                        vg.setPadding(0, 0, 0, 0);
-                        ViewGroup.LayoutParams p = vg.getLayoutParams();
-                        if (p != null) {
-                            p.height = ViewGroup.LayoutParams.MATCH_PARENT;
-                            if (p instanceof ViewGroup.MarginLayoutParams) {
-                                ((ViewGroup.MarginLayoutParams) p).topMargin = 0;
-                                ((ViewGroup.MarginLayoutParams) p).bottomMargin = 0;
-                            }
-                            if (p instanceof LinearLayout.LayoutParams) {
-                                ((LinearLayout.LayoutParams) p).gravity = Gravity.CENTER_VERTICAL | Gravity.END;
-                            } else if (p instanceof FrameLayout.LayoutParams) {
-                                ((FrameLayout.LayoutParams) p).gravity = Gravity.CENTER_VERTICAL | Gravity.END;
-                            }
-                            vg.setLayoutParams(p);
-                        }
-                    } else if (vg instanceof LinearLayout) {
-                        LinearLayout ll = (LinearLayout) vg;
-                        ll.setOrientation(LinearLayout.HORIZONTAL);
-                        ll.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
-                        ll.setBaselineAligned(false);
-                    }
-                }
-                if (cur == root) {
-                    break;
-                }
-                cur = cur.getParent() instanceof View ? (View) cur.getParent() : null;
-            }
-
-            ViewGroup.LayoutParams rlp = root.getLayoutParams();
-            if (rlp != null) {
-                int minW = dpToPx(root.getResources(), 56.0f);
-                if (rlp.width > 0 && rlp.width < minW) {
-                    rlp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
-                }
-                if (rlp instanceof LinearLayout.LayoutParams) {
-                    ((LinearLayout.LayoutParams) rlp).gravity = Gravity.CENTER_VERTICAL;
-                } else if (rlp instanceof FrameLayout.LayoutParams) {
-                    ((FrameLayout.LayoutParams) rlp).gravity = Gravity.CENTER_VERTICAL | Gravity.END;
-                }
-                root.setLayoutParams(rlp);
-            }
-            if (root instanceof LinearLayout) {
-                ((LinearLayout) root).setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
-            } else if (root instanceof FrameLayout) {
-                root.setPadding(root.getPaddingLeft(), 0, root.getPaddingRight(), 0);
-            }
-
-            ViewGroup.LayoutParams lp = numView.getLayoutParams();
-            if (lp != null) {
-                lp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
-                lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
-                if (lp instanceof ViewGroup.MarginLayoutParams) {
-                    ((ViewGroup.MarginLayoutParams) lp).setMargins(0, 0, 0, 0);
-                }
-                if (lp instanceof LinearLayout.LayoutParams) {
-                    LinearLayout.LayoutParams llp = (LinearLayout.LayoutParams) lp;
-                    llp.gravity = Gravity.CENTER_VERTICAL | Gravity.END;
-                    llp.weight = 0.0f;
-                } else if (lp instanceof FrameLayout.LayoutParams) {
-                    ((FrameLayout.LayoutParams) lp).gravity = Gravity.CENTER_VERTICAL | Gravity.END;
-                } else if (lp instanceof RelativeLayout.LayoutParams) {
-                    RelativeLayout.LayoutParams rllp = (RelativeLayout.LayoutParams) lp;
-                    rllp.removeRule(RelativeLayout.ABOVE);
-                    rllp.removeRule(RelativeLayout.BELOW);
-                    rllp.removeRule(RelativeLayout.ALIGN_TOP);
-                    rllp.removeRule(RelativeLayout.ALIGN_BOTTOM);
-                    rllp.removeRule(RelativeLayout.ALIGN_PARENT_TOP);
-                    rllp.removeRule(RelativeLayout.ALIGN_PARENT_BOTTOM);
-                    rllp.removeRule(RelativeLayout.ALIGN_BASELINE);
-                    rllp.addRule(RelativeLayout.CENTER_VERTICAL);
-                    rllp.addRule(RelativeLayout.ALIGN_PARENT_END);
-                }
-                numView.setLayoutParams(lp);
-            }
-
-            numView.setTranslationY(0.0f);
-            numView.setScaleX(1.0f);
-            numView.setScaleY(1.0f);
-            numView.requestLayout();
-            if (unitView != null) {
-                unitView.setVisibility(View.GONE);
-            }
-        } finally {
-            INTERNAL_UPDATE.set(prev);
-        }
-    }
-
-    private static void applyNumStyle(TextView tv) {
-        Boolean prev = INTERNAL_UPDATE.get();
-        INTERNAL_UPDATE.set(Boolean.TRUE);
-        try {
-            tv.setSingleLine(true);
-            tv.setMaxLines(1);
-            tv.setEllipsize(null);
-            tv.setMinWidth(0);
-            tv.setMinimumWidth(0);
-            tv.setMaxWidth(Integer.MAX_VALUE);
-            tv.setIncludeFontPadding(false);
-            tv.setLineSpacing(0.0f, 1.0f);
-            tv.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, SPEED_TEXT_SIZE_DP);
-            tv.setTypeface(buildNormalTypeface(tv.getTypeface()));
-            int endPx = dpToPx(tv.getResources(), RIGHT_GAP_DP);
-            tv.setPadding(0, 0, endPx, 0);
-            tv.setTranslationY(0.0f);
-        } finally {
-            INTERNAL_UPDATE.set(prev);
-        }
-    }
-
-    private static void ensureStyleIfDrifted(TextView tv) {
-        float expectedPx = dpToPxFloat(tv.getResources(), SPEED_TEXT_SIZE_DP);
-        if (Math.abs(tv.getTextSize() - expectedPx) > 1.0f) {
-            applyNumStyle(tv);
-        }
-    }
-
     private static void forceGone(View v) {
-        if (v.getVisibility() == View.GONE) {
+        if (v == null || v.getVisibility() == View.GONE) {
             return;
         }
         Boolean prev = INTERNAL_UPDATE.get();
         INTERNAL_UPDATE.set(Boolean.TRUE);
         try {
             v.setVisibility(View.GONE);
-        } finally {
-            INTERNAL_UPDATE.set(prev);
-        }
-    }
-
-    private static void clearText(TextView tv) {
-        Boolean prev = INTERNAL_UPDATE.get();
-        INTERNAL_UPDATE.set(Boolean.TRUE);
-        try {
-            tv.setText("");
-        } finally {
-            INTERNAL_UPDATE.set(prev);
-        }
-    }
-
-    private static void syncNumText(SpeedPair pair) {
-        String combined = buildCombined(pair);
-        CharSequence current = pair.numView.getText();
-        if (current != null && combined.equals(current.toString())) {
-            return;
-        }
-        Boolean prev = INTERNAL_UPDATE.get();
-        INTERNAL_UPDATE.set(Boolean.TRUE);
-        try {
-            pair.numView.setText(combined);
         } finally {
             INTERNAL_UPDATE.set(prev);
         }
@@ -676,28 +526,6 @@ public class MainHook implements IXposedHookLoadPackage {
             .replaceAll("[\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]", "")
             .replace('\u00A0', ' ')
             .trim();
-    }
-
-    private static boolean isNumView(Object obj) {
-        if (!(obj instanceof TextView)) {
-            return false;
-        }
-        synchronized (LOCK) {
-            return NUM_VIEWS.containsKey(obj);
-        }
-    }
-
-    private static Typeface buildNormalTypeface(Typeface base) {
-        Typeface src = base != null ? base : Typeface.DEFAULT;
-        return Typeface.create(src, SPEED_FONT_WEIGHT, false);
-    }
-
-    private static float dpToPxFloat(Resources res, float dp) {
-        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, res.getDisplayMetrics());
-    }
-
-    private static int dpToPx(Resources res, float dp) {
-        return Math.round(dpToPxFloat(res, dp));
     }
 
     private static String cachedEntryName(Resources res, int id) {
