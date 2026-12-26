@@ -2,10 +2,12 @@ package com.example.hyperstatusspeed;
 
 import android.app.KeyguardManager;
 import android.content.Context;
+import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.os.SystemClock;
 import android.text.Layout;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -18,6 +20,7 @@ import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.RelativeLayout;
 import android.widget.TextView;
 import java.lang.reflect.Method;
@@ -45,6 +48,9 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final float BAR_RIGHT_GAP_DP = 5.5f;
     private static final float ICON_TO_SPEED_GAP_DP = 4.0f;
     private static final float MAX_HOST_HEIGHT_DP = 80.0f;
+    private static final float MAX_FALLBACK_ICON_WIDTH_DP = 64.0f;
+    private static final long REDISCOVER_INTERVAL_MS = 300L;
+    private static final long FALLBACK_INTERVAL_MS = 200L;
 
     private static final Pattern NUM_PATTERN = Pattern.compile("^\\s*([0-9]+(?:\\.[0-9]+)?)\\s*$");
     private static final Pattern COMBINED_PATTERN = Pattern.compile(
@@ -96,12 +102,19 @@ public class MainHook implements IXposedHookLoadPackage {
         final TextView clock;
         KeyguardManager km;
         ViewGroup host;
-        View notifArea;
-        View notifIcons;
         TextView speedView;
+        final List<View> notifContainers = new ArrayList<>();
+        final List<View> fallbackIcons = new ArrayList<>();
+        final int[] hostLoc = new int[2];
+        final int[] tmpLoc = new int[2];
+        int lastOrientation = -1;
+        long lastRescanMs = 0L;
+        long lastFallbackMs = 0L;
         boolean listenerAdded = false;
         boolean attachedLogged = false;
-        boolean iconSnapLogged = false;
+        boolean loggedPortraitSnap = false;
+        boolean loggedLandscapeSnap = false;
+        boolean loggedLandscapeEmpty = false;
         boolean noHostLogged = false;
         int attachAttempts = 0;
         String lastRenderKey = "";
@@ -159,7 +172,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!TARGET_PKG.equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log(TAG + "loaded v1.6 proc=" + lpparam.processName);
+        XposedBridge.log(TAG + "loaded v1.7 proc=" + lpparam.processName);
         hookLayoutInflater();
         hookViewBehavior();
         hookClockClass(lpparam.classLoader);
@@ -485,8 +498,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
         ViewGroup preferredHost = null;
         ViewGroup fallbackHost = null;
-        View foundNotifArea = null;
-        View foundNotifIcons = null;
+        List<View> foundContainers = new ArrayList<>();
 
         ViewParent p = clock.getParent();
         int depth = 0;
@@ -497,17 +509,16 @@ public class MainHook implements IXposedHookLoadPackage {
                 break;
             }
 
-            View[] notifPair = findNotifViews(vg, clock);
-            if (notifPair[0] != null || notifPair[1] != null) {
+            List<View> localFound = new ArrayList<>();
+            collectNotifContainers(vg, clock, null, localFound);
+            if (!localFound.isEmpty()) {
                 if (vg instanceof FrameLayout || vg instanceof RelativeLayout) {
                     preferredHost = vg;
-                    foundNotifArea = notifPair[0];
-                    foundNotifIcons = notifPair[1];
+                    foundContainers = localFound;
                     break;
                 } else if (fallbackHost == null && vg.getClass().getName().contains("ConstraintLayout")) {
                     fallbackHost = vg;
-                    foundNotifArea = notifPair[0];
-                    foundNotifIcons = notifPair[1];
+                    foundContainers = localFound;
                 }
             }
             p = vg.getParent();
@@ -568,9 +579,9 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         holder.host = host;
-        holder.notifArea = foundNotifArea;
-        holder.notifIcons = foundNotifIcons;
         holder.speedView = speedView;
+        holder.notifContainers.clear();
+        holder.notifContainers.addAll(foundContainers);
 
         host.addView(speedView, lp);
         speedView.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateOverlay(holder));
@@ -581,37 +592,58 @@ public class MainHook implements IXposedHookLoadPackage {
 
         if (!holder.attachedLogged) {
             holder.attachedLogged = true;
-            XposedBridge.log(TAG + "attachedOverlay host=" + host.getClass().getSimpleName()
-                + "(" + cachedEntryName(host.getResources(), host.getId()) + ")"
+            XposedBridge.log(TAG + "attachedOverlay host=" + describeView(host)
                 + " h=" + host.getHeight()
                 + " clock=" + clock.getClass().getSimpleName()
-                + " notifArea=" + describeView(foundNotifArea)
-                + " notifIcons=" + describeView(foundNotifIcons));
+                + " containers=" + describeViewList(foundContainers));
         }
     }
 
-    private static View[] findNotifViews(ViewGroup root, View skip) {
-        View[] out = new View[2];
-        findNotifViewsRecursive(root, skip, out);
-        return out;
+    private static ViewGroup findSearchRoot(ViewGroup host, int maxHostHeight) {
+        ViewGroup cur = host;
+        int depth = 0;
+        while (depth < 3) {
+            ViewParent p = cur.getParent();
+            if (!(p instanceof ViewGroup)) {
+                break;
+            }
+            ViewGroup pg = (ViewGroup) p;
+            int h = pg.getHeight();
+            if (h <= 0 || h > maxHostHeight) {
+                break;
+            }
+            cur = pg;
+            depth++;
+        }
+        return cur;
     }
 
-    private static void findNotifViewsRecursive(View v, View skip, View[] out) {
-        if (v == null || v == skip) {
-            return;
+    private static boolean isNotifContainer(View v) {
+        if (v == null) {
+            return false;
         }
         String entry = cachedEntryName(v.getResources(), v.getId());
+        if ("notification_icon_area".equals(entry)
+            || "notification_icon_area_inner".equals(entry)
+            || "notificationIcons".equals(entry)) {
+            return true;
+        }
         String cls = v.getClass().getName();
-        if (out[0] == null && ("notification_icon_area".equals(entry) || "notification_icon_area_inner".equals(entry))) {
-            out[0] = v;
+        return cls.contains("NotificationIconContainer");
+    }
+
+    private static void collectNotifContainers(View v, View skipClock, View skipSpeed, List<View> out) {
+        if (v == null || v == skipClock || v == skipSpeed) {
+            return;
         }
-        if (out[1] == null && ("notificationIcons".equals(entry) || cls.contains("NotificationIconContainer"))) {
-            out[1] = v;
+        if (isNotifContainer(v)) {
+            out.add(v);
+            return;
         }
-        if (v instanceof ViewGroup && (out[0] == null || out[1] == null)) {
+        if (v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
             for (int i = 0; i < vg.getChildCount(); i++) {
-                findNotifViewsRecursive(vg.getChildAt(i), skip, out);
+                collectNotifContainers(vg.getChildAt(i), skipClock, skipSpeed, out);
             }
         }
     }
@@ -658,8 +690,40 @@ public class MainHook implements IXposedHookLoadPackage {
             return;
         }
 
-        float clockLeft = getVisualLeftInHost(clock, host);
-        float clockTop = getVisualTopInHost(clock, host);
+        Resources res = clock.getResources();
+        int curOri = res.getConfiguration().orientation;
+        boolean isLand = (curOri == Configuration.ORIENTATION_LANDSCAPE);
+        boolean oriChanged = (holder.lastOrientation != curOri);
+        if (oriChanged) {
+            holder.lastOrientation = curOri;
+            holder.notifContainers.clear();
+            holder.fallbackIcons.clear();
+            holder.lastRescanMs = 0L;
+            holder.lastFallbackMs = 0L;
+            holder.lastRenderKey = "";
+            if (isLand) {
+                holder.loggedLandscapeSnap = false;
+                holder.loggedLandscapeEmpty = false;
+            } else {
+                holder.loggedPortraitSnap = false;
+            }
+        }
+
+        int maxHostHeight = dpToPx(res, MAX_HOST_HEIGHT_DP);
+        ViewGroup searchRoot = findSearchRoot(host, maxHostHeight);
+
+        host.getLocationInWindow(holder.hostLoc);
+        float hostScaleX = host.getScaleX();
+        if (Math.abs(hostScaleX) < 0.01f) {
+            hostScaleX = 1.0f;
+        }
+        float hostScaleY = host.getScaleY();
+        if (Math.abs(hostScaleY) < 0.01f) {
+            hostScaleY = 1.0f;
+        }
+
+        float clockLeft = getRelativeLeft(clock, host, holder.hostLoc, holder.tmpLoc, hostScaleX);
+        float clockTop = getRelativeTop(clock, host, holder.hostLoc, holder.tmpLoc, hostScaleY);
         if (Float.isNaN(clockLeft) || Float.isNaN(clockTop)) {
             setSpeedVisibility(speedView, View.GONE);
             return;
@@ -668,27 +732,153 @@ public class MainHook implements IXposedHookLoadPackage {
         float clockTextRight;
         Layout clockLayout = clock.getLayout();
         if (clockLayout != null && clockLayout.getLineCount() > 0) {
-            clockTextRight = clockLeft + clock.getCompoundPaddingLeft() + clockLayout.getLineRight(0);
+            clockTextRight = clockLeft + (clock.getCompoundPaddingLeft() + clockLayout.getLineRight(0)) * clock.getScaleX();
         } else {
-            clockTextRight = clockLeft + clock.getCompoundPaddingLeft() + clock.getPaint().measureText(clockText.toString());
+            clockTextRight = clockLeft + (clock.getCompoundPaddingLeft() + clock.getPaint().measureText(clockText.toString())) * clock.getScaleX();
         }
 
+        int screenW = res.getDisplayMetrics().widthPixels;
+        float maxIconLeft = Math.max(
+            clockTextRight + dpToPx(res, 120.0f),
+            (screenW * 0.50f - holder.hostLoc[0]) / hostScaleX
+        );
+
+        long now = SystemClock.uptimeMillis();
+        boolean needRediscover = holder.notifContainers.isEmpty();
+        if (!needRediscover) {
+            for (int i = 0; i < holder.notifContainers.size(); i++) {
+                if (!isDescendantOf(holder.notifContainers.get(i), searchRoot)) {
+                    needRediscover = true;
+                    break;
+                }
+            }
+        }
+        if (needRediscover && (oriChanged || now - holder.lastRescanMs >= REDISCOVER_INTERVAL_MS)) {
+            holder.lastRescanMs = now;
+            holder.notifContainers.clear();
+            collectNotifContainers(searchRoot, clock, speedView, holder.notifContainers);
+        }
+
+        boolean wantSnapLog = isLand ? !holder.loggedLandscapeSnap : !holder.loggedPortraitSnap;
         ScanResult scan = new ScanResult();
-        if (!holder.iconSnapLogged) {
+        if (wantSnapLog) {
             scan.debug = new StringBuilder();
         }
-        View scanRoot = holder.notifArea != null ? holder.notifArea : holder.notifIcons;
-        if (scanRoot != null && isViewAncestorVisible(scanRoot, host)) {
-            scanVisibleIcons(scanRoot, host, speedView, scan);
+
+        for (int i = 0; i < holder.notifContainers.size(); i++) {
+            View container = holder.notifContainers.get(i);
+            if (isViewAncestorVisible(container, searchRoot)) {
+                scanVisibleIcons(
+                    container,
+                    host,
+                    clock,
+                    speedView,
+                    holder.hostLoc,
+                    holder.tmpLoc,
+                    hostScaleX,
+                    clockTextRight,
+                    maxIconLeft,
+                    scan
+                );
+            }
         }
 
-        boolean hasIcons = scan.count > 0 && scan.maxRight > clockTextRight;
-        if (hasIcons && !holder.iconSnapLogged && scan.debug != null) {
-            holder.iconSnapLogged = true;
-            XposedBridge.log(TAG + "notifSnap count=" + scan.count
+        if (scan.count == 0 && now - holder.lastRescanMs >= REDISCOVER_INTERVAL_MS) {
+            holder.lastRescanMs = now;
+            List<View> refreshed = new ArrayList<>();
+            collectNotifContainers(searchRoot, clock, speedView, refreshed);
+            if (!refreshed.equals(holder.notifContainers)) {
+                holder.notifContainers.clear();
+                holder.notifContainers.addAll(refreshed);
+                for (int i = 0; i < holder.notifContainers.size(); i++) {
+                    View container = holder.notifContainers.get(i);
+                    if (isViewAncestorVisible(container, searchRoot)) {
+                        scanVisibleIcons(
+                            container,
+                            host,
+                            clock,
+                            speedView,
+                            holder.hostLoc,
+                            holder.tmpLoc,
+                            hostScaleX,
+                            clockTextRight,
+                            maxIconLeft,
+                            scan
+                        );
+                    }
+                }
+            }
+        }
+
+        String snapSource = "primary";
+        if (scan.count == 0) {
+            if (oriChanged || now - holder.lastFallbackMs >= FALLBACK_INTERVAL_MS) {
+                holder.lastFallbackMs = now;
+                holder.fallbackIcons.clear();
+                ScanResult fb = new ScanResult();
+                if ((isLand && !holder.loggedLandscapeEmpty) || wantSnapLog) {
+                    fb.debug = new StringBuilder();
+                }
+                scanFallbackIcons(
+                    searchRoot,
+                    host,
+                    clock,
+                    speedView,
+                    holder.hostLoc,
+                    holder.tmpLoc,
+                    hostScaleX,
+                    clockTextRight,
+                    maxIconLeft,
+                    fb,
+                    holder.fallbackIcons
+                );
+                if (fb.count > 0) {
+                    scan.count = fb.count;
+                    scan.maxRight = fb.maxRight;
+                    scan.debug = fb.debug;
+                    snapSource = "fallback";
+                } else if (isLand && !holder.loggedLandscapeEmpty) {
+                    holder.loggedLandscapeEmpty = true;
+                    logLandscapeEmpty(searchRoot, holder, clockTextRight, maxIconLeft, fb.debug);
+                }
+            } else if (!holder.fallbackIcons.isEmpty()) {
+                for (int i = 0; i < holder.fallbackIcons.size(); i++) {
+                    View fv = holder.fallbackIcons.get(i);
+                    if (isViewAncestorVisible(fv, searchRoot)) {
+                        scanVisibleIcons(
+                            fv,
+                            host,
+                            clock,
+                            speedView,
+                            holder.hostLoc,
+                            holder.tmpLoc,
+                            hostScaleX,
+                            clockTextRight,
+                            maxIconLeft,
+                            scan
+                        );
+                    }
+                }
+                if (scan.count > 0) {
+                    snapSource = "fallback";
+                }
+            }
+        }
+
+        boolean hasIcons = scan.count > 0 && scan.maxRight > clockTextRight + 1.0f;
+        if (hasIcons && wantSnapLog) {
+            if (isLand) {
+                holder.loggedLandscapeSnap = true;
+            } else {
+                holder.loggedPortraitSnap = true;
+            }
+            XposedBridge.log(TAG + "notifSnap ori=" + (isLand ? "L" : "P")
+                + " src=" + snapSource
+                + " count=" + scan.count
                 + " clockR=" + Math.round(clockTextRight)
                 + " maxIconR=" + Math.round(scan.maxRight)
-                + " items=[" + scan.debug.toString() + "]");
+                + " root=" + describeView(searchRoot)
+                + " items=[" + (scan.debug != null ? scan.debug.toString() : "") + "]");
         }
 
         syncClockTypography(clock, speedView);
@@ -698,7 +888,7 @@ public class MainHook implements IXposedHookLoadPackage {
             holder.lastRenderKey = renderKey;
             CharSequence content = hasIcons
                 ? latestSpeedText
-                : buildBarPrefixedText(speedView.getResources(), latestSpeedText);
+                : buildBarPrefixedText(res, latestSpeedText);
             Boolean prev = INTERNAL_UPDATE.get();
             INTERNAL_UPDATE.set(Boolean.TRUE);
             try {
@@ -716,7 +906,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         float targetX = hasIcons
-            ? scan.maxRight + dpToPx(speedView.getResources(), ICON_TO_SPEED_GAP_DP)
+            ? scan.maxRight + dpToPx(res, ICON_TO_SPEED_GAP_DP)
             : clockTextRight;
         float targetTx = targetX - speedView.getLeft();
         if (Math.abs(speedView.getTranslationX() - targetTx) > 0.25f) {
@@ -736,6 +926,34 @@ public class MainHook implements IXposedHookLoadPackage {
                 speedView.setTranslationY(targetTy);
             }
         }
+    }
+
+    private static void logLandscapeEmpty(
+        ViewGroup searchRoot,
+        ClockHolder holder,
+        float clockTextRight,
+        float maxIconLeft,
+        StringBuilder fbDebug
+    ) {
+        StringBuilder cs = new StringBuilder();
+        for (int i = 0; i < holder.notifContainers.size(); i++) {
+            View c = holder.notifContainers.get(i);
+            if (i > 0) {
+                cs.append(", ");
+            }
+            cs.append(describeView(c))
+                .append(":vis").append(c.getVisibility())
+                .append(":a").append(String.format(Locale.US, "%.2f", c.getAlpha()))
+                .append(":att").append(isDescendantOf(c, searchRoot) ? 1 : 0);
+            if (c instanceof ViewGroup) {
+                cs.append(":n").append(((ViewGroup) c).getChildCount());
+            }
+        }
+        XposedBridge.log(TAG + "landEmpty root=" + describeView(searchRoot)
+            + " clockR=" + Math.round(clockTextRight)
+            + " maxL=" + Math.round(maxIconLeft)
+            + " containers=[" + cs.toString() + "]"
+            + " skipped=[" + (fbDebug != null ? fbDebug.toString() : "") + "]");
     }
 
     private static void syncClockTypography(TextView clock, TextView speedView) {
@@ -801,20 +1019,90 @@ public class MainHook implements IXposedHookLoadPackage {
         return false;
     }
 
+    private static boolean isDescendantOf(View view, ViewGroup ancestor) {
+        if (view == null || ancestor == null) {
+            return false;
+        }
+        if (view == ancestor) {
+            return true;
+        }
+        ViewParent p = view.getParent();
+        while (p != null) {
+            if (p == ancestor) {
+                return true;
+            }
+            p = p.getParent();
+        }
+        return false;
+    }
+
     private static boolean isViewAncestorVisible(View view, ViewGroup stopAt) {
+        if (view == null || stopAt == null) {
+            return false;
+        }
         View cur = view;
         while (cur != null && cur != stopAt) {
-            if (cur.getVisibility() != View.VISIBLE || cur.getAlpha() < 0.05f) {
+            if (cur.getVisibility() != View.VISIBLE || cur.getAlpha() < 0.05f || cur.getScaleX() < 0.05f) {
                 return false;
             }
             ViewParent p = cur.getParent();
             cur = p instanceof View ? (View) p : null;
         }
-        return true;
+        return cur == stopAt;
     }
 
-    private static void scanVisibleIcons(View v, ViewGroup host, View skip, ScanResult out) {
-        if (v == null || v == skip) {
+    private static boolean isExcludedContainer(View v) {
+        String entry = cachedEntryName(v.getResources(), v.getId()).toLowerCase(Locale.US);
+        if (entry.isEmpty()) {
+            return false;
+        }
+        return entry.contains("system_icon")
+            || entry.contains("statusicons")
+            || entry.contains("status_icon_area")
+            || entry.contains("battery")
+            || entry.contains("mobile")
+            || entry.contains("wifi")
+            || entry.contains("signal")
+            || entry.contains("carrier")
+            || entry.contains("operator")
+            || entry.contains("privacy")
+            || entry.contains("cutout")
+            || entry.contains("network_speed");
+    }
+
+    private static boolean isExcludedIconName(String entryLower) {
+        if (entryLower.isEmpty()) {
+            return false;
+        }
+        return entryLower.contains("battery")
+            || entryLower.contains("signal")
+            || entryLower.contains("wifi")
+            || entryLower.contains("mobile")
+            || entryLower.contains("carrier")
+            || entryLower.contains("operator")
+            || entryLower.contains("privacy")
+            || entryLower.contains("cutout")
+            || entryLower.contains("location")
+            || entryLower.contains("alarm")
+            || entryLower.contains("bluetooth")
+            || entryLower.contains("hotspot")
+            || entryLower.contains("volte")
+            || entryLower.contains("speed");
+    }
+
+    private static void scanVisibleIcons(
+        View v,
+        ViewGroup host,
+        View skipClock,
+        View skipSpeed,
+        int[] hostLoc,
+        int[] tmpLoc,
+        float hostScaleX,
+        float clockTextRight,
+        float maxIconLeft,
+        ScanResult out
+    ) {
+        if (v == null || v == skipClock || v == skipSpeed) {
             return;
         }
         if (v.getVisibility() != View.VISIBLE || v.getAlpha() < 0.25f || v.getScaleX() < 0.25f) {
@@ -823,7 +1111,18 @@ public class MainHook implements IXposedHookLoadPackage {
         if (v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
             for (int i = 0; i < vg.getChildCount(); i++) {
-                scanVisibleIcons(vg.getChildAt(i), host, skip, out);
+                scanVisibleIcons(
+                    vg.getChildAt(i),
+                    host,
+                    skipClock,
+                    skipSpeed,
+                    hostLoc,
+                    tmpLoc,
+                    hostScaleX,
+                    clockTextRight,
+                    maxIconLeft,
+                    out
+                );
             }
             return;
         }
@@ -836,18 +1135,124 @@ public class MainHook implements IXposedHookLoadPackage {
         if (vs == 2) {
             return;
         }
-        float left = getVisualLeftInHost(v, host);
+        float left = getRelativeLeft(v, host, hostLoc, tmpLoc, hostScaleX);
         if (Float.isNaN(left)) {
             return;
         }
-        float right = left + w;
-        if (right <= left + 1.0f || left >= host.getWidth()) {
+        float right = left + w * Math.abs(v.getScaleX());
+        if (right <= clockTextRight + 1.0f || left >= maxIconLeft) {
             return;
         }
         out.count++;
         if (right > out.maxRight) {
             out.maxRight = right;
         }
+        if (out.debug != null) {
+            if (out.debug.length() > 0) {
+                out.debug.append(", ");
+            }
+            out.debug.append(v.getClass().getSimpleName())
+                .append(":").append(Math.round(left)).append("->").append(Math.round(right))
+                .append(":vs").append(vs);
+        }
+    }
+
+    private static void scanFallbackIcons(
+        View v,
+        ViewGroup host,
+        View skipClock,
+        View skipSpeed,
+        int[] hostLoc,
+        int[] tmpLoc,
+        float hostScaleX,
+        float clockTextRight,
+        float maxIconLeft,
+        ScanResult out,
+        List<View> outIcons
+    ) {
+        if (v == null || v == skipClock || v == skipSpeed) {
+            return;
+        }
+        boolean isSpeedRoot;
+        synchronized (LOCK) {
+            isSpeedRoot = SPEED_ROOTS.contains(v);
+        }
+        if (isSpeedRoot) {
+            return;
+        }
+        if (v.getVisibility() != View.VISIBLE || v.getAlpha() < 0.05f || v.getScaleX() < 0.05f) {
+            return;
+        }
+        if (isExcludedContainer(v)) {
+            return;
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                scanFallbackIcons(
+                    vg.getChildAt(i),
+                    host,
+                    skipClock,
+                    skipSpeed,
+                    hostLoc,
+                    tmpLoc,
+                    hostScaleX,
+                    clockTextRight,
+                    maxIconLeft,
+                    out,
+                    outIcons
+                );
+            }
+            return;
+        }
+
+        String cls = v.getClass().getName();
+        String entryLower = cachedEntryName(v.getResources(), v.getId()).toLowerCase(Locale.US);
+        if (isExcludedIconName(entryLower)) {
+            return;
+        }
+        boolean isIconLike = cls.contains("StatusBarIconView")
+            || cls.contains("NotificationIcon")
+            || (v instanceof ImageView && ((ImageView) v).getDrawable() != null);
+        if (!isIconLike) {
+            return;
+        }
+
+        int w = v.getWidth();
+        int h = v.getHeight();
+        if (w <= 0 || h <= 0 || w > dpToPx(v.getResources(), MAX_FALLBACK_ICON_WIDTH_DP)) {
+            return;
+        }
+        float left = getRelativeLeft(v, host, hostLoc, tmpLoc, hostScaleX);
+        if (Float.isNaN(left)) {
+            return;
+        }
+        float right = left + w * Math.abs(v.getScaleX());
+        float tolLeft = clockTextRight - dpToPx(v.getResources(), 4.0f);
+        if (left < tolLeft || left >= maxIconLeft || right <= clockTextRight + 1.0f) {
+            return;
+        }
+
+        int vs = getVisibleState(v);
+        if (vs == 2 || v.getAlpha() < 0.25f || v.getScaleX() < 0.25f) {
+            if (out.debug != null) {
+                if (out.debug.length() > 0) {
+                    out.debug.append(", ");
+                }
+                out.debug.append(v.getClass().getSimpleName())
+                    .append(":").append(Math.round(left)).append("->").append(Math.round(right))
+                    .append(":vs").append(vs)
+                    .append(":a").append(String.format(Locale.US, "%.2f", v.getAlpha()))
+                    .append(":sx").append(String.format(Locale.US, "%.2f", v.getScaleX()));
+            }
+            return;
+        }
+
+        out.count++;
+        if (right > out.maxRight) {
+            out.maxRight = right;
+        }
+        outIcons.add(v);
         if (out.debug != null) {
             if (out.debug.length() > 0) {
                 out.debug.append(", ");
@@ -879,6 +1284,22 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             return -1;
         }
+    }
+
+    private static float getRelativeLeft(View child, ViewGroup host, int[] hostLoc, int[] tmpLoc, float hostScaleX) {
+        if (child.isAttachedToWindow() && host.isAttachedToWindow()) {
+            child.getLocationInWindow(tmpLoc);
+            return (tmpLoc[0] - hostLoc[0]) / hostScaleX;
+        }
+        return getVisualLeftInHost(child, host);
+    }
+
+    private static float getRelativeTop(View child, ViewGroup host, int[] hostLoc, int[] tmpLoc, float hostScaleY) {
+        if (child.isAttachedToWindow() && host.isAttachedToWindow()) {
+            child.getLocationInWindow(tmpLoc);
+            return (tmpLoc[1] - hostLoc[1]) / hostScaleY;
+        }
+        return getVisualTopInHost(child, host);
     }
 
     private static float getVisualLeftInHost(View child, ViewGroup host) {
@@ -918,6 +1339,18 @@ public class MainHook implements IXposedHookLoadPackage {
             return "null";
         }
         return v.getClass().getSimpleName() + "(" + cachedEntryName(v.getResources(), v.getId()) + ")";
+    }
+
+    private static String describeViewList(List<View> views) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < views.size(); i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(describeView(views.get(i)));
+        }
+        sb.append("]");
+        return sb.toString();
     }
 
     private static void collectTextViews(View view, List<TextView> out) {
