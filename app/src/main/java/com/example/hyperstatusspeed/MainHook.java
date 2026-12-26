@@ -42,7 +42,6 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final WeakHashMap<TextView, SpeedPair> SPEED_PAIRS = new WeakHashMap<>();
     private static final WeakHashMap<TextView, Boolean> NUM_VIEWS = new WeakHashMap<>();
     private static final WeakHashMap<TextView, Boolean> UNIT_VIEWS = new WeakHashMap<>();
-    private static final WeakHashMap<View, Boolean> LOGGED_ROOTS = new WeakHashMap<>();
     private static final ConcurrentHashMap<Integer, String> ENTRY_NAME_CACHE = new ConcurrentHashMap<>();
 
     private static final ThreadLocal<Boolean> INTERNAL_UPDATE =
@@ -67,7 +66,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!TARGET_PKG.equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log(TAG + "loaded v1.1 proc=" + lpparam.processName);
+        XposedBridge.log(TAG + "loaded v1.2 proc=" + lpparam.processName);
         hookResources();
         hookLayoutInflater();
         hookViewBehavior();
@@ -264,8 +263,7 @@ public class MainHook implements IXposedHookLoadPackage {
                             : "";
                         if (isNum) {
                             updateRawFromNum(pair, raw);
-                            String combined = buildCombined(pair);
-                            param.args[0] = combined;
+                            param.args[0] = buildCombined(pair);
                             ensureStyleIfDrifted(tv);
                             if (pair.unitView != null) {
                                 forceGone(pair.unitView);
@@ -420,7 +418,6 @@ public class MainHook implements IXposedHookLoadPackage {
                 if (finalUnit != null) {
                     forceGone(finalUnit);
                 }
-                logStructureOnce(v, finalNum, finalUnit);
             }
 
             @Override
@@ -428,30 +425,11 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         });
 
-        logStructureOnce(root, numView, unitView);
-    }
-
-    private static void logStructureOnce(View root, TextView numView, TextView unitView) {
-        synchronized (LOCK) {
-            if (LOGGED_ROOTS.containsKey(root)) {
-                return;
+        root.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (top != oldTop || bottom != oldBottom) {
+                normalizeLayout(v, finalNum, finalUnit);
             }
-            if (root.getParent() == null) {
-                return;
-            }
-            LOGGED_ROOTS.put(root, Boolean.TRUE);
-        }
-        ViewGroup.LayoutParams rlp = root.getLayoutParams();
-        ViewGroup.LayoutParams nlp = numView.getLayoutParams();
-        String info = "attached root=" + root.getClass().getName()
-            + " rootParent=" + root.getParent().getClass().getName()
-            + " rootLP=" + (rlp != null ? rlp.getClass().getSimpleName() + "(" + rlp.width + "x" + rlp.height + ")" : "null")
-            + " numParent=" + (numView.getParent() != null ? numView.getParent().getClass().getName() : "null")
-            + " numId=" + cachedEntryName(numView.getResources(), numView.getId())
-            + " numLP=" + (nlp != null ? nlp.getClass().getSimpleName() + "(" + nlp.width + "x" + nlp.height + ")" : "null")
-            + " unitId=" + (unitView != null ? cachedEntryName(unitView.getResources(), unitView.getId()) : "none")
-            + " textSizePx=" + numView.getTextSize();
-        XposedBridge.log(TAG + info);
+        });
     }
 
     private static void collectTextViews(View view, List<TextView> out) {
@@ -476,7 +454,23 @@ public class MainHook implements IXposedHookLoadPackage {
                     ViewGroup vg = (ViewGroup) cur;
                     vg.setClipChildren(false);
                     vg.setClipToPadding(false);
-                    if (vg instanceof LinearLayout) {
+                    if (cur != root && vg instanceof FrameLayout) {
+                        vg.setPadding(0, 0, 0, 0);
+                        ViewGroup.LayoutParams p = vg.getLayoutParams();
+                        if (p != null) {
+                            p.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                            if (p instanceof ViewGroup.MarginLayoutParams) {
+                                ((ViewGroup.MarginLayoutParams) p).topMargin = 0;
+                                ((ViewGroup.MarginLayoutParams) p).bottomMargin = 0;
+                            }
+                            if (p instanceof LinearLayout.LayoutParams) {
+                                ((LinearLayout.LayoutParams) p).gravity = Gravity.CENTER_VERTICAL | Gravity.END;
+                            } else if (p instanceof FrameLayout.LayoutParams) {
+                                ((FrameLayout.LayoutParams) p).gravity = Gravity.CENTER_VERTICAL | Gravity.END;
+                            }
+                            vg.setLayoutParams(p);
+                        }
+                    } else if (vg instanceof LinearLayout) {
                         LinearLayout ll = (LinearLayout) vg;
                         ll.setOrientation(LinearLayout.HORIZONTAL);
                         ll.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
@@ -494,8 +488,18 @@ public class MainHook implements IXposedHookLoadPackage {
                 int minW = dpToPx(root.getResources(), 56.0f);
                 if (rlp.width > 0 && rlp.width < minW) {
                     rlp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
-                    root.setLayoutParams(rlp);
                 }
+                if (rlp instanceof LinearLayout.LayoutParams) {
+                    ((LinearLayout.LayoutParams) rlp).gravity = Gravity.CENTER_VERTICAL;
+                } else if (rlp instanceof FrameLayout.LayoutParams) {
+                    ((FrameLayout.LayoutParams) rlp).gravity = Gravity.CENTER_VERTICAL | Gravity.END;
+                }
+                root.setLayoutParams(rlp);
+            }
+            if (root instanceof LinearLayout) {
+                ((LinearLayout) root).setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+            } else if (root instanceof FrameLayout) {
+                root.setPadding(root.getPaddingLeft(), 0, root.getPaddingRight(), 0);
             }
 
             ViewGroup.LayoutParams lp = numView.getLayoutParams();
@@ -522,18 +526,6 @@ public class MainHook implements IXposedHookLoadPackage {
                     rllp.removeRule(RelativeLayout.ALIGN_BASELINE);
                     rllp.addRule(RelativeLayout.CENTER_VERTICAL);
                     rllp.addRule(RelativeLayout.ALIGN_PARENT_END);
-                } else if (lp.getClass().getName().contains("ConstraintLayout$LayoutParams")) {
-                    trySetIntField(lp, "topToTop", 0);
-                    trySetIntField(lp, "bottomToBottom", 0);
-                    trySetIntField(lp, "topToBottom", -1);
-                    trySetIntField(lp, "bottomToTop", -1);
-                    trySetIntField(lp, "baselineToBaseline", -1);
-                    trySetIntField(lp, "startToStart", 0);
-                    trySetIntField(lp, "endToEnd", 0);
-                    trySetIntField(lp, "startToEnd", -1);
-                    trySetIntField(lp, "endToStart", -1);
-                    trySetFloatField(lp, "horizontalBias", 1.0f);
-                    trySetFloatField(lp, "verticalBias", 0.5f);
                 }
                 numView.setLayoutParams(lp);
             }
@@ -706,20 +698,6 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static int dpToPx(Resources res, float dp) {
         return Math.round(dpToPxFloat(res, dp));
-    }
-
-    private static void trySetIntField(Object obj, String name, int val) {
-        try {
-            XposedHelpers.setIntField(obj, name, val);
-        } catch (Throwable ignored) {
-        }
-    }
-
-    private static void trySetFloatField(Object obj, String name, float val) {
-        try {
-            XposedHelpers.setFloatField(obj, name, val);
-        } catch (Throwable ignored) {
-        }
     }
 
     private static String cachedEntryName(Resources res, int id) {
