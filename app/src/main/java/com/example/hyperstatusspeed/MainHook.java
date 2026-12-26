@@ -40,9 +40,9 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final String TAG = "HyperStatusSpeed: ";
     private static final String TARGET_PKG = "com.android.systemui";
 
-    private static final float BAR_LEFT_GAP_DP = 3.0f;
+    private static final float BAR_LEFT_GAP_DP = 5.5f;
     private static final float BAR_WIDTH_DP = 1.3f;
-    private static final float BAR_RIGHT_GAP_DP = 3.0f;
+    private static final float BAR_RIGHT_GAP_DP = 5.5f;
     private static final float ICON_TO_SPEED_GAP_DP = 4.0f;
     private static final float MAX_HOST_HEIGHT_DP = 80.0f;
 
@@ -159,7 +159,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!TARGET_PKG.equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log(TAG + "loaded v1.5 proc=" + lpparam.processName);
+        XposedBridge.log(TAG + "loaded v1.6 proc=" + lpparam.processName);
         hookLayoutInflater();
         hookViewBehavior();
         hookClockClass(lpparam.classLoader);
