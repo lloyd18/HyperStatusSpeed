@@ -3,9 +3,9 @@ package com.example.hyperstatusspeed;
 import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.res.Resources;
-import android.text.SpannableStringBuilder;
-import android.text.Spanned;
-import android.text.style.RelativeSizeSpan;
+import android.text.TextUtils;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
@@ -28,7 +28,10 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public class MainHook implements IXposedHookLoadPackage {
     private static final String TAG = "HyperStatusSpeed: ";
     private static final String TARGET_PKG = "com.android.systemui";
-    private static final String SEP = " | ";
+    private static final String SEP = "丨";
+    private static final String SPEED_SLOT_SAMPLE = "999.9 K";
+    private static final float CLOCK_RIGHT_PAD_DP = 1.5f;
+    private static final float CLOCK_RIGHT_MARGIN_DP = 0.0f;
 
     private static final Pattern NUM_PATTERN = Pattern.compile("^\\s*([0-9]+(?:\\.[0-9]+)?)\\s*$");
     private static final Pattern COMBINED_PATTERN = Pattern.compile(
@@ -44,7 +47,10 @@ public class MainHook implements IXposedHookLoadPackage {
         Collections.newSetFromMap(new WeakHashMap<>());
     private static final Set<TextView> CLOCK_VIEWS =
         Collections.newSetFromMap(new WeakHashMap<>());
+    private static final Set<TextView> LOGGED_CLOCKS =
+        Collections.newSetFromMap(new WeakHashMap<>());
     private static final WeakHashMap<TextView, String> CLOCK_BASE_TEXT = new WeakHashMap<>();
+    private static final WeakHashMap<TextView, ClockOrigState> CLOCK_ORIG_STATE = new WeakHashMap<>();
     private static final ConcurrentHashMap<Integer, String> ENTRY_NAME_CACHE = new ConcurrentHashMap<>();
 
     private static final ThreadLocal<Boolean> INTERNAL_UPDATE =
@@ -67,12 +73,37 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
+    private static final class ClockOrigState {
+        final int minWidth;
+        final int padEnd;
+        final int gravity;
+        final int maxLines;
+        final int maxWidth;
+        final TextUtils.TruncateAt ellipsize;
+        boolean hasMargin;
+        int marginEnd;
+
+        ClockOrigState(TextView tv) {
+            this.minWidth = tv.getMinimumWidth();
+            this.padEnd = tv.getPaddingEnd();
+            this.gravity = tv.getGravity();
+            this.maxLines = tv.getMaxLines();
+            this.maxWidth = tv.getMaxWidth();
+            this.ellipsize = tv.getEllipsize();
+            ViewGroup.LayoutParams lp = tv.getLayoutParams();
+            if (lp instanceof ViewGroup.MarginLayoutParams) {
+                this.hasMargin = true;
+                this.marginEnd = ((ViewGroup.MarginLayoutParams) lp).getMarginEnd();
+            }
+        }
+    }
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!TARGET_PKG.equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log(TAG + "loaded v1.3 proc=" + lpparam.processName);
+        XposedBridge.log(TAG + "loaded v1.4 proc=" + lpparam.processName);
         hookLayoutInflater();
         hookViewBehavior();
         hookClockClass(lpparam.classLoader);
@@ -249,8 +280,10 @@ public class MainHook implements IXposedHookLoadPackage {
                                 CLOCK_BASE_TEXT.put(tv, base);
                             }
                             if (shouldShowOnClock(tv)) {
+                                applyClockSlotLayout(tv, base);
                                 param.args[0] = buildClockText(base, latestSpeedText);
                             } else {
+                                restoreClockSlotLayout(tv);
                                 param.args[0] = base;
                             }
                         }
@@ -348,6 +381,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 return;
             }
             CLOCK_VIEWS.add(tv);
+            CLOCK_ORIG_STATE.put(tv, new ClockOrigState(tv));
             CharSequence cur = tv.getText();
             if (cur != null) {
                 CLOCK_BASE_TEXT.put(tv, stripSpeedSuffix(cur.toString()));
@@ -399,9 +433,14 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
 
-        CharSequence target = shouldShowOnClock(tv)
-            ? buildClockText(base, latestSpeedText)
-            : base;
+        CharSequence target;
+        if (shouldShowOnClock(tv)) {
+            applyClockSlotLayout(tv, base);
+            target = buildClockText(base, latestSpeedText);
+        } else {
+            restoreClockSlotLayout(tv);
+            target = base;
+        }
 
         Boolean prev = INTERNAL_UPDATE.get();
         INTERNAL_UPDATE.set(Boolean.TRUE);
@@ -412,19 +451,167 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    private static CharSequence buildClockText(String base, String speed) {
+    private static void applyClockSlotLayout(TextView tv, String base) {
+        if (tv == null || base == null || base.isEmpty() || tv.getPaint() == null || tv.getResources() == null) {
+            return;
+        }
+        ClockOrigState orig;
+        synchronized (LOCK) {
+            orig = CLOCK_ORIG_STATE.get(tv);
+            if (orig == null) {
+                orig = new ClockOrigState(tv);
+                CLOCK_ORIG_STATE.put(tv, orig);
+            }
+        }
+
+        ViewGroup.LayoutParams lp = tv.getLayoutParams();
+        if (!orig.hasMargin && lp instanceof ViewGroup.MarginLayoutParams) {
+            orig.hasMargin = true;
+            orig.marginEnd = ((ViewGroup.MarginLayoutParams) lp).getMarginEnd();
+        }
+
+        int targetPadEnd = dpToPx(tv.getResources(), CLOCK_RIGHT_PAD_DP);
+        int targetMarginEnd = dpToPx(tv.getResources(), CLOCK_RIGHT_MARGIN_DP);
+
+        if (tv.getMaxLines() != 1) {
+            tv.setMaxLines(1);
+        }
+        if (tv.getEllipsize() != null) {
+            tv.setEllipsize(null);
+        }
+        if (tv.getMaxWidth() != Integer.MAX_VALUE) {
+            tv.setMaxWidth(Integer.MAX_VALUE);
+        }
+        int targetGravity = Gravity.START | Gravity.CENTER_VERTICAL;
+        if (tv.getGravity() != targetGravity) {
+            tv.setGravity(targetGravity);
+        }
+        if (tv.getPaddingEnd() != targetPadEnd) {
+            tv.setPaddingRelative(
+                tv.getPaddingStart(),
+                tv.getPaddingTop(),
+                targetPadEnd,
+                tv.getPaddingBottom()
+            );
+        }
+        if (lp instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+            if (mlp.getMarginEnd() != targetMarginEnd) {
+                mlp.setMarginEnd(targetMarginEnd);
+                tv.setLayoutParams(mlp);
+            }
+        }
+
+        String sample = base + SEP + SPEED_SLOT_SAMPLE;
+        float textWidth = tv.getPaint().measureText(sample);
+        int targetMinWidth = (int) Math.ceil(textWidth) + tv.getPaddingStart() + targetPadEnd;
+        if (tv.getMinimumWidth() != targetMinWidth) {
+            tv.setMinWidth(targetMinWidth);
+            tv.setMinimumWidth(targetMinWidth);
+        }
+
+        logClockMetricsOnce(tv, targetMinWidth);
+    }
+
+    private static void restoreClockSlotLayout(TextView tv) {
+        if (tv == null) {
+            return;
+        }
+        ClockOrigState orig;
+        synchronized (LOCK) {
+            orig = CLOCK_ORIG_STATE.get(tv);
+        }
+        if (orig == null) {
+            return;
+        }
+        if (tv.getMinimumWidth() != orig.minWidth) {
+            tv.setMinWidth(orig.minWidth);
+            tv.setMinimumWidth(orig.minWidth);
+        }
+        if (tv.getPaddingEnd() != orig.padEnd) {
+            tv.setPaddingRelative(
+                tv.getPaddingStart(),
+                tv.getPaddingTop(),
+                orig.padEnd,
+                tv.getPaddingBottom()
+            );
+        }
+        if (tv.getGravity() != orig.gravity) {
+            tv.setGravity(orig.gravity);
+        }
+        if (tv.getMaxLines() != orig.maxLines) {
+            tv.setMaxLines(orig.maxLines);
+        }
+        if (tv.getMaxWidth() != orig.maxWidth) {
+            tv.setMaxWidth(orig.maxWidth);
+        }
+        if (tv.getEllipsize() != orig.ellipsize) {
+            tv.setEllipsize(orig.ellipsize);
+        }
+        ViewGroup.LayoutParams lp = tv.getLayoutParams();
+        if (orig.hasMargin && lp instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+            if (mlp.getMarginEnd() != orig.marginEnd) {
+                mlp.setMarginEnd(orig.marginEnd);
+                tv.setLayoutParams(mlp);
+            }
+        }
+    }
+
+    private static void logClockMetricsOnce(TextView tv, int minWidth) {
+        ClockOrigState orig;
+        synchronized (LOCK) {
+            if (LOGGED_CLOCKS.contains(tv) || !tv.isAttachedToWindow()) {
+                return;
+            }
+            LOGGED_CLOCKS.add(tv);
+            orig = CLOCK_ORIG_STATE.get(tv);
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("clockMetrics cls=").append(tv.getClass().getSimpleName());
+        sb.append(" origPadEnd=").append(orig != null ? orig.padEnd : -1);
+        sb.append(" origMarginEnd=").append(orig != null && orig.hasMargin ? orig.marginEnd : -1);
+        sb.append(" minW=").append(minWidth);
+        sb.append(" textSize=").append(tv.getTextSize());
+
+        if (tv.getParent() instanceof ViewGroup) {
+            ViewGroup parent = (ViewGroup) tv.getParent();
+            sb.append(" parent=").append(parent.getClass().getSimpleName())
+                .append("(").append(cachedEntryName(tv.getResources(), parent.getId())).append(")");
+            int idx = parent.indexOfChild(tv);
+            View sib = (idx >= 0 && idx + 1 < parent.getChildCount()) ? parent.getChildAt(idx + 1) : null;
+            if (sib != null) {
+                appendSiblingInfo(sb, "sib", sib, tv.getResources());
+            } else if (parent.getParent() instanceof ViewGroup) {
+                ViewGroup grand = (ViewGroup) parent.getParent();
+                int pIdx = grand.indexOfChild(parent);
+                View pSib = (pIdx >= 0 && pIdx + 1 < grand.getChildCount()) ? grand.getChildAt(pIdx + 1) : null;
+                if (pSib != null) {
+                    appendSiblingInfo(sb, "parentSib", pSib, tv.getResources());
+                }
+            }
+        }
+        XposedBridge.log(TAG + sb.toString());
+    }
+
+    private static void appendSiblingInfo(StringBuilder sb, String label, View v, Resources res) {
+        int mStart = 0;
+        ViewGroup.LayoutParams lp = v.getLayoutParams();
+        if (lp instanceof ViewGroup.MarginLayoutParams) {
+            mStart = ((ViewGroup.MarginLayoutParams) lp).getMarginStart();
+        }
+        sb.append(" ").append(label).append("=").append(v.getClass().getSimpleName())
+            .append("(").append(cachedEntryName(res, v.getId())).append(")")
+            .append(" padStart=").append(v.getPaddingStart())
+            .append(" marginStart=").append(mStart)
+            .append(" vis=").append(v.getVisibility());
+    }
+
+    private static String buildClockText(String base, String speed) {
         if (base == null || base.isEmpty() || speed == null || speed.isEmpty()) {
             return base != null ? base : "";
         }
-        SpannableStringBuilder ssb = new SpannableStringBuilder();
-        ssb.append(base);
-        int sepStart = ssb.length();
-        ssb.append(SEP);
-        ssb.setSpan(new RelativeSizeSpan(0.82f), sepStart, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        int speedStart = ssb.length();
-        ssb.append(speed);
-        ssb.setSpan(new RelativeSizeSpan(0.92f), speedStart, ssb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        return ssb;
+        return base + SEP + speed;
     }
 
     private static String stripSpeedSuffix(String raw) {
@@ -526,6 +713,10 @@ public class MainHook implements IXposedHookLoadPackage {
             .replaceAll("[\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF]", "")
             .replace('\u00A0', ' ')
             .trim();
+    }
+
+    private static int dpToPx(Resources res, float dp) {
+        return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, res.getDisplayMetrics()));
     }
 
     private static String cachedEntryName(Resources res, int id) {
