@@ -7,11 +7,33 @@ android {
     compileSdk 34
 
     defaultConfig {
-        applicationId "com.example.hyperstatusspeed"
+        applicationId "io.github.lloyd18.hyperstatusspeed"
         minSdk 28
         targetSdk 34
         versionCode 9
         versionName "1.8"
+    }
+
+    signingConfigs {
+        release {
+            def ksPath = System.getenv("KEYSTORE_PATH")
+            if (ksPath) {
+                storeFile file(ksPath)
+                storePassword System.getenv("KEYSTORE_PASSWORD")
+                keyAlias System.getenv("KEY_ALIAS")
+                keyPassword System.getenv("KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            def ksPath = System.getenv("KEYSTORE_PATH")
+            if (ksPath) {
+                signingConfig signingConfigs.release
+            }
+        }
     }
 
     compileOptions {
