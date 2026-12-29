@@ -9,6 +9,10 @@ import android.database.ContentObserver;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
@@ -32,6 +36,7 @@ import android.widget.TextView;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -87,6 +92,9 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile int cachedSettingState = -1;
     private static volatile String settingSource = "none";
     private static volatile boolean allReqHiddenLogged = false;
+    private static final Set<Network> ACTIVE_NETWORKS = new HashSet<>();
+    private static volatile boolean networkCallbackRegistered = false;
+    private static volatile int cachedNetworkState = -1;
 
     private static final class SpeedPair {
         final View root;
@@ -184,7 +192,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!TARGET_PKG.equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log(TAG + "loaded v1.8 proc=" + lpparam.processName);
+        XposedBridge.log(TAG + "loaded v1.9 proc=" + lpparam.processName);
         hookLayoutInflater();
         hookViewBehavior();
         hookClockClass(lpparam.classLoader);
@@ -307,7 +315,7 @@ public class MainHook implements IXposedHookLoadPackage {
                             param.args[0] = View.GONE;
                         }
                         if (rootPair != null && prevVis != vis) {
-                            if (cachedSettingState == -1) {
+                            if (cachedSettingState == -1 || cachedNetworkState == -1) {
                                 if (!hasAnyVisibleSpeedRoot()) {
                                     clearSpeedData();
                                 }
@@ -317,7 +325,8 @@ public class MainHook implements IXposedHookLoadPackage {
                                     allReqHiddenLogged = false;
                                 } else if (!hasAnyVisibleSpeedRoot() && !allReqHiddenLogged) {
                                     allReqHiddenLogged = true;
-                                    XposedBridge.log(TAG + "allSpeedRootsHidden while setting=1 src=" + settingSource);
+                                    XposedBridge.log(TAG + "allSpeedRootsHidden while setting=1 src=" + settingSource
+                                        + " netState=" + cachedNetworkState);
                                 }
                             }
                         }
@@ -402,6 +411,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         Context app = ctx.getApplicationContext();
         final Context appCtx = app != null ? app : ctx;
+        ensureNetworkCallback(appCtx);
         int initial = readSettingState(appCtx);
         if (initial == 0) {
             clearSpeedData();
@@ -511,13 +521,92 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
+    private static void ensureNetworkCallback(Context ctx) {
+        if (ctx == null) {
+            return;
+        }
+        synchronized (LOCK) {
+            if (networkCallbackRegistered) {
+                return;
+            }
+            networkCallbackRegistered = true;
+        }
+        try {
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) {
+                cachedNetworkState = -1;
+                XposedBridge.log(TAG + "networkCallback skipped: ConnectivityManager is null");
+                return;
+            }
+            Network active = cm.getActiveNetwork();
+            if (active == null) {
+                cachedNetworkState = 0;
+                clearSpeedData();
+            } else {
+                cachedNetworkState = -1;
+            }
+            NetworkRequest req = new NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build();
+            ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    int prevState;
+                    int count;
+                    synchronized (LOCK) {
+                        prevState = cachedNetworkState;
+                        ACTIVE_NETWORKS.add(network);
+                        count = ACTIVE_NETWORKS.size();
+                        cachedNetworkState = 1;
+                    }
+                    if (prevState != 1) {
+                        allReqHiddenLogged = false;
+                        XposedBridge.log(TAG + "netStateChanged " + prevState + "->1 count=" + count);
+                    }
+                    refreshAllOverlays();
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    int prevState;
+                    boolean becomeEmpty = false;
+                    synchronized (LOCK) {
+                        prevState = cachedNetworkState;
+                        boolean removed = ACTIVE_NETWORKS.remove(network);
+                        if (removed && ACTIVE_NETWORKS.isEmpty()) {
+                            cachedNetworkState = 0;
+                            becomeEmpty = true;
+                        }
+                    }
+                    if (becomeEmpty) {
+                        clearSpeedData();
+                        if (prevState != 0) {
+                            XposedBridge.log(TAG + "netStateChanged " + prevState + "->0 count=0");
+                        }
+                        refreshAllOverlays();
+                    }
+                }
+            };
+            cm.registerNetworkCallback(req, cb, new Handler(Looper.getMainLooper()));
+            XposedBridge.log(TAG + "networkCallback registered initState=" + cachedNetworkState);
+        } catch (Throwable t) {
+            cachedNetworkState = -1;
+            XposedBridge.log(TAG + "registerNetworkCallback failed: " + t);
+        }
+    }
+
     private static boolean isSpeedEnabled() {
         int state = cachedSettingState;
         if (state == 0) {
             return false;
         }
+        int netState = cachedNetworkState;
+        if (netState == 0) {
+            return false;
+        }
         if (state == 1) {
-            return true;
+            return netState == 1 || hasAnyVisibleSpeedRoot();
         }
         return hasAnyVisibleSpeedRoot();
     }
