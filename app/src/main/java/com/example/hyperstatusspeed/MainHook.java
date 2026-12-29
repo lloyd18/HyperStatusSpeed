@@ -92,6 +92,8 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile int cachedSettingState = -1;
     private static volatile String settingSource = "none";
     private static volatile boolean allReqHiddenLogged = false;
+    private static int reqVisLogCount = 0;
+    private static int speedTextLogCount = 0;
     private static final Set<Network> ACTIVE_NETWORKS = new HashSet<>();
     private static volatile boolean networkCallbackRegistered = false;
     private static volatile int cachedNetworkState = -1;
@@ -138,6 +140,10 @@ public class MainHook implements IXposedHookLoadPackage {
         boolean noHostLogged = false;
         int attachAttempts = 0;
         String lastRenderKey = "";
+        String lastDiagReason = "";
+        int diagCount = 0;
+        boolean loggedDrawZero = false;
+        boolean loggedDraw = false;
 
         ClockHolder(TextView clock) {
             this.clock = clock;
@@ -192,7 +198,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!TARGET_PKG.equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log(TAG + "loaded v1.9 proc=" + lpparam.processName);
+        XposedBridge.log(TAG + "loaded v1.9-diag proc=" + lpparam.processName);
         hookLayoutInflater();
         hookViewBehavior();
         hookClockClass(lpparam.classLoader);
@@ -201,7 +207,8 @@ public class MainHook implements IXposedHookLoadPackage {
     private void hookClockClass(ClassLoader cl) {
         String[] clockClasses = new String[] {
             "com.android.systemui.statusbar.policy.Clock",
-            "com.android.systemui.statusbar.views.MiuiClock"
+            "com.android.systemui.statusbar.views.MiuiClock",
+            "com.android.systemui.statusbar.views.MiuiStatusBarClock"
         };
         for (final String clsName : clockClasses) {
             try {
@@ -311,6 +318,21 @@ public class MainHook implements IXposedHookLoadPackage {
                         if (rootPair != null) {
                             rootPair.requestedVis = vis;
                         }
+                        if (rootPair != null && prevVis != vis) {
+                            boolean doLog = false;
+                            synchronized (LOCK) {
+                                if (reqVisLogCount < 6) {
+                                    reqVisLogCount++;
+                                    doLog = true;
+                                }
+                            }
+                            if (doLog) {
+                                XposedBridge.log(TAG + "speedReqVis " + prevVis + "->" + vis
+                                    + " root=" + rootPair.root.getClass().getSimpleName()
+                                    + " set=" + cachedSettingState
+                                    + " net=" + cachedNetworkState);
+                            }
+                        }
                         if (vis != View.GONE) {
                             param.args[0] = View.GONE;
                         }
@@ -363,7 +385,23 @@ public class MainHook implements IXposedHookLoadPackage {
                                 ? param.args[0].toString()
                                 : "";
                             forceGone(pair.root);
-                            if (!isSpeedEnabled()) {
+                            boolean enabled = isSpeedEnabled();
+                            boolean doLog = false;
+                            synchronized (LOCK) {
+                                if (speedTextLogCount < 6) {
+                                    speedTextLogCount++;
+                                    doLog = true;
+                                }
+                            }
+                            if (!enabled) {
+                                if (doLog) {
+                                    XposedBridge.log(TAG + "speedSetText drop"
+                                        + " kind=" + (isNum ? "num" : "unit")
+                                        + " raw=[" + raw.replace('\n', ' ') + "]"
+                                        + " set=" + cachedSettingState
+                                        + " net=" + cachedNetworkState
+                                        + " anyReqVis=" + (hasAnyVisibleSpeedRoot() ? 1 : 0));
+                                }
                                 return;
                             }
                             if (isNum) {
@@ -372,6 +410,14 @@ public class MainHook implements IXposedHookLoadPackage {
                                 pair.rawUnit = formatSpeedUnit(raw);
                             }
                             String combined = buildCombined(pair);
+                            if (doLog) {
+                                XposedBridge.log(TAG + "speedSetText ok"
+                                    + " kind=" + (isNum ? "num" : "unit")
+                                    + " raw=[" + raw.replace('\n', ' ') + "]"
+                                    + " combined=[" + combined + "]"
+                                    + " set=" + cachedSettingState
+                                    + " net=" + cachedNetworkState);
+                            }
                             if (!combined.isEmpty() && !combined.equals(latestSpeedText)) {
                                 latestSpeedText = combined;
                                 refreshAllOverlays();
@@ -691,7 +737,11 @@ public class MainHook implements IXposedHookLoadPackage {
         }
         refreshAllOverlays();
         XposedBridge.log(TAG + "registered speed root=" + root.getClass().getSimpleName()
-            + " reqVis=" + pair.requestedVis);
+            + " reqVis=" + pair.requestedVis
+            + " tvCount=" + textViews.size()
+            + " num=" + describeView(numView) + "[" + numView.getText() + "]"
+            + " unit=" + describeView(unitView)
+            + "[" + (unitView != null ? unitView.getText() : "") + "]");
     }
 
     private static boolean isClockCandidate(TextView tv) {
@@ -965,6 +1015,26 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         if (!shouldShow) {
+            String reason = !speedHooked ? "noHook"
+                : !isSpeedEnabled() ? "disabled"
+                : (latestSpeedText == null || latestSpeedText.isEmpty()) ? "emptyText"
+                : isKeyguardLocked(holder) ? "locked"
+                : !clock.isShown() ? "clkHidden"
+                : clock.getAlpha() < 0.05f ? "clkAlpha"
+                : clock.getWidth() <= 0 ? "clkW0"
+                : (clockText == null || clockText.length() == 0) ? "clkEmpty"
+                : "other";
+            if (!reason.equals(holder.lastDiagReason) && holder.diagCount < 8) {
+                holder.lastDiagReason = reason;
+                holder.diagCount++;
+                XposedBridge.log(TAG + "overlaySkip reason=" + reason
+                    + " clk=" + clock.getClass().getSimpleName()
+                    + " set=" + cachedSettingState
+                    + " net=" + cachedNetworkState
+                    + " anyReqVis=" + (hasAnyVisibleSpeedRoot() ? 1 : 0)
+                    + " latest=[" + latestSpeedText + "]"
+                    + " preDraw=" + (holder.listenerAdded ? 1 : 0));
+            }
             holder.lastRenderKey = "";
             setSpeedVisibility(speedView, View.GONE);
             return;
@@ -1205,6 +1275,35 @@ public class MainHook implements IXposedHookLoadPackage {
             if (speedView.getHeight() > 0 && Math.abs(speedView.getTranslationY() - targetTy) > 0.25f) {
                 speedView.setTranslationY(targetTy);
             }
+        }
+        int svW = speedView.getWidth();
+        if ((svW > 0 && !holder.loggedDraw) || (svW == 0 && !holder.loggedDrawZero)) {
+            if (svW > 0) {
+                holder.loggedDraw = true;
+            } else {
+                holder.loggedDrawZero = true;
+            }
+            XposedBridge.log(TAG + "overlayDraw text=[" + latestSpeedText + "]"
+                + " host=" + host.getWidth() + "x" + host.getHeight()
+                + " clip=" + host.getClipChildren()
+                + " clk=" + Math.round(clockLeft) + "->" + Math.round(clockTextRight)
+                + ",t" + Math.round(clockTop)
+                + ",w" + clock.getWidth()
+                + ",h" + clock.getHeight()
+                + ",b" + clockBase
+                + ",c" + Integer.toHexString(clock.getCurrentTextColor())
+                + ",s" + Math.round(clock.getTextSize())
+                + ",a" + String.format(Locale.US, "%.2f", alpha)
+                + " sv=" + speedView.getLeft() + "," + speedView.getTop()
+                + "," + svW + "x" + speedView.getHeight()
+                + ",tx" + Math.round(speedView.getTranslationX())
+                + ",ty" + Math.round(speedView.getTranslationY())
+                + ",b" + speedBase
+                + ",c" + Integer.toHexString(speedView.getCurrentTextColor())
+                + ",s" + Math.round(speedView.getTextSize())
+                + ",vis" + speedView.getVisibility()
+                + " targetX=" + Math.round(targetX)
+                + " hasIcons=" + (hasIcons ? 1 : 0));
         }
     }
 
