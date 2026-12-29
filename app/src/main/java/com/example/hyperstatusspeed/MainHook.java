@@ -59,6 +59,8 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final float BAR_WIDTH_DP = 1.3f;
     private static final float BAR_RIGHT_GAP_DP = 5.5f;
     private static final float ICON_TO_SPEED_GAP_DP = 1.0f;
+    private static final float MIN_ICON_TO_SPEED_GAP_DP = 0.5f;
+    private static final float MAX_ICON_TO_SPEED_GAP_DP = 8.0f;
     private static final float MAX_HOST_HEIGHT_DP = 80.0f;
     private static final float MAX_FALLBACK_ICON_WIDTH_DP = 64.0f;
     private static final long REDISCOVER_INTERVAL_MS = 300L;
@@ -118,6 +120,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static final class ScanResult {
         int count = 0;
+        float minLeft = Float.POSITIVE_INFINITY;
         float maxRight = Float.NEGATIVE_INFINITY;
         StringBuilder debug = null;
     }
@@ -1117,6 +1120,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 );
                 if (fb.count > 0) {
                     scan.count = fb.count;
+                    scan.minLeft = fb.minLeft;
                     scan.maxRight = fb.maxRight;
                     scan.debug = fb.debug;
                     snapSource = "fallback";
@@ -1149,6 +1153,13 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         boolean hasIcons = scan.count > 0 && scan.maxRight > clockTextRight + 1.0f;
+        float iconGap = dpToPx(res, ICON_TO_SPEED_GAP_DP);
+        if (hasIcons && scan.minLeft < Float.POSITIVE_INFINITY) {
+            float rawGap = scan.minLeft - clockTextRight;
+            float minGap = dpToPx(res, MIN_ICON_TO_SPEED_GAP_DP);
+            float maxGap = dpToPx(res, MAX_ICON_TO_SPEED_GAP_DP);
+            iconGap = Math.max(minGap, Math.min(maxGap, rawGap));
+        }
         if (hasIcons && wantSnapLog) {
             if (isLand) {
                 holder.loggedLandscapeSnap = true;
@@ -1159,7 +1170,9 @@ public class MainHook implements IXposedHookLoadPackage {
                 + " src=" + snapSource
                 + " count=" + scan.count
                 + " clockR=" + Math.round(clockTextRight)
+                + " minIconL=" + (scan.minLeft < Float.POSITIVE_INFINITY ? Math.round(scan.minLeft) : -1)
                 + " maxIconR=" + Math.round(scan.maxRight)
+                + " gap=" + Math.round(iconGap)
                 + " root=" + describeView(searchRoot)
                 + " items=[" + (scan.debug != null ? scan.debug.toString() : "") + "]");
         }
@@ -1189,7 +1202,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         float targetX = hasIcons
-            ? scan.maxRight + dpToPx(res, ICON_TO_SPEED_GAP_DP)
+            ? scan.maxRight + iconGap
             : clockTextRight;
         float targetTx = targetX - speedView.getLeft();
         if (Math.abs(speedView.getTranslationX() - targetTx) > 0.25f) {
@@ -1427,6 +1440,9 @@ public class MainHook implements IXposedHookLoadPackage {
             return;
         }
         out.count++;
+        if (left < out.minLeft) {
+            out.minLeft = left;
+        }
         if (right > out.maxRight) {
             out.maxRight = right;
         }
@@ -1532,6 +1548,9 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         out.count++;
+        if (left < out.minLeft) {
+            out.minLeft = left;
+        }
         if (right > out.maxRight) {
             out.maxRight = right;
         }
