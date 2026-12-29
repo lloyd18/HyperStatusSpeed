@@ -6,7 +6,7 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="HyperOS 4 single-line status bar network speed style" />
+            android:value="HyperOS single-line status bar network speed style" />
         <meta-data
             android:name="xposedminversion"
             android:value="82" />
