@@ -94,6 +94,11 @@ public class MainHook implements IXposedHookLoadPackage {
     private static volatile boolean allReqHiddenLogged = false;
     private static int reqVisLogCount = 0;
     private static int speedTextLogCount = 0;
+    private static volatile boolean speedMethodsLogged = false;
+    private static final Rect EMPTY_RECT = new Rect(0, 0, 0, 0);
+    private static final Set<Class<?>> SPEED_CLASS_HOOKED =
+        Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private static final Method SET_MEASURED_DIM_METHOD = findSetMeasuredDimMethod();
     private static final Set<Network> ACTIVE_NETWORKS = new HashSet<>();
     private static volatile boolean networkCallbackRegistered = false;
     private static volatile int cachedNetworkState = -1;
@@ -198,7 +203,7 @@ public class MainHook implements IXposedHookLoadPackage {
         if (!TARGET_PKG.equals(lpparam.packageName)) {
             return;
         }
-        XposedBridge.log(TAG + "loaded v1.9-diag proc=" + lpparam.processName);
+        XposedBridge.log(TAG + "loaded v1.9-diag2 proc=" + lpparam.processName);
         hookLayoutInflater();
         hookViewBehavior();
         hookClockClass(lpparam.classLoader);
@@ -306,19 +311,15 @@ public class MainHook implements IXposedHookLoadPackage {
                         }
                         int vis = (int) param.args[0];
                         SpeedPair rootPair;
-                        boolean isUnit;
                         synchronized (LOCK) {
                             rootPair = SPEED_ROOT_PAIRS.get(param.thisObject);
-                            isUnit = UNIT_VIEWS.containsKey(param.thisObject);
                         }
-                        if (rootPair == null && !isUnit) {
+                        if (rootPair == null) {
                             return;
                         }
-                        int prevVis = rootPair != null ? rootPair.requestedVis : -1;
-                        if (rootPair != null) {
-                            rootPair.requestedVis = vis;
-                        }
-                        if (rootPair != null && prevVis != vis) {
+                        int prevVis = rootPair.requestedVis;
+                        rootPair.requestedVis = vis;
+                        if (prevVis != vis) {
                             boolean doLog = false;
                             synchronized (LOCK) {
                                 if (reqVisLogCount < 6) {
@@ -331,11 +332,20 @@ public class MainHook implements IXposedHookLoadPackage {
                                     + " root=" + rootPair.root.getClass().getSimpleName()
                                     + " set=" + cachedSettingState
                                     + " net=" + cachedNetworkState);
+                                if (vis == View.VISIBLE) {
+                                    final SpeedPair probePair = rootPair;
+                                    probePair.root.postDelayed(() -> XposedBridge.log(
+                                        TAG + "speedProbe"
+                                        + " vis=" + probePair.root.getVisibility()
+                                        + " shown=" + probePair.root.isShown()
+                                        + " size=" + probePair.root.getWidth() + "x" + probePair.root.getHeight()
+                                        + " num=[" + probePair.numView.getText() + "]"
+                                        + " unit=[" + (probePair.unitView != null ? probePair.unitView.getText() : "") + "]"
+                                        + " latest=[" + latestSpeedText + "]"), 3000L);
+                                }
                             }
                         }
-                        if (vis != View.GONE) {
-                            param.args[0] = View.GONE;
-                        }
+                        hideOriginalSpeedView(rootPair.root);
                         if (rootPair != null && prevVis != vis) {
                             if (cachedSettingState == -1 || cachedNetworkState == -1) {
                                 if (!hasAnyVisibleSpeedRoot()) {
@@ -384,7 +394,7 @@ public class MainHook implements IXposedHookLoadPackage {
                             String raw = param.args[0] instanceof CharSequence
                                 ? param.args[0].toString()
                                 : "";
-                            forceGone(pair.root);
+                            hideOriginalSpeedView(pair.root);
                             boolean enabled = isSpeedEnabled();
                             boolean doLog = false;
                             synchronized (LOCK) {
@@ -728,7 +738,19 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         speedHooked = true;
-        forceGone(root);
+        if (!speedMethodsLogged) {
+            speedMethodsLogged = true;
+            StringBuilder ms = new StringBuilder();
+            for (Method m : root.getClass().getDeclaredMethods()) {
+                if (ms.length() > 0) {
+                    ms.append(",");
+                }
+                ms.append(m.getName());
+            }
+            XposedBridge.log(TAG + "speedMethods cls=" + root.getClass().getName()
+                + " m=[" + ms.toString() + "]");
+        }
+        hideOriginalSpeedView(root);
         if (isSpeedEnabled()) {
             String combined = buildCombined(pair);
             if (!combined.isEmpty()) {
@@ -1740,6 +1762,96 @@ public class MainHook implements IXposedHookLoadPackage {
             ViewGroup vg = (ViewGroup) view;
             for (int i = 0; i < vg.getChildCount(); i++) {
                 collectTextViews(vg.getChildAt(i), out);
+            }
+        }
+    }
+
+    private static Method findSetMeasuredDimMethod() {
+        try {
+            Method m = View.class.getDeclaredMethod("setMeasuredDimension", int.class, int.class);
+            m.setAccessible(true);
+            return m;
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "findSetMeasuredDimMethod failed: " + t);
+            return null;
+        }
+    }
+
+    private static void ensureSpeedRootCollapsed(Class<?> rootCls) {
+        if (rootCls == null) {
+            return;
+        }
+        Class<?> targetCls = rootCls;
+        Method onMeasure = null;
+        while (targetCls != null && onMeasure == null) {
+            try {
+                onMeasure = targetCls.getDeclaredMethod("onMeasure", int.class, int.class);
+            } catch (NoSuchMethodException ignored) {
+                targetCls = targetCls.getSuperclass();
+            }
+        }
+        if (onMeasure == null || !SPEED_CLASS_HOOKED.add(targetCls)) {
+            return;
+        }
+        try {
+            XposedBridge.hookMethod(
+                onMeasure,
+                new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (SET_MEASURED_DIM_METHOD == null || !(param.thisObject instanceof View)) {
+                            return;
+                        }
+                        View v = (View) param.thisObject;
+                        boolean isSpeedRoot;
+                        synchronized (LOCK) {
+                            isSpeedRoot = SPEED_ROOT_PAIRS.containsKey(v);
+                        }
+                        if (!isSpeedRoot) {
+                            return;
+                        }
+                        try {
+                            SET_MEASURED_DIM_METHOD.invoke(v, 0, 0);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            );
+            XposedBridge.log(TAG + "hooked onMeasure on " + targetCls.getName());
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "hook onMeasure failed: " + t);
+        }
+    }
+
+    private static void hideOriginalSpeedView(View root) {
+        if (root == null) {
+            return;
+        }
+        ensureSpeedRootCollapsed(root.getClass());
+        if (root.getAlpha() != 0.0f) {
+            root.setAlpha(0.0f);
+        }
+        Rect curClip = root.getClipBounds();
+        if (curClip == null || !curClip.isEmpty()) {
+            root.setClipBounds(EMPTY_RECT);
+        }
+        if (root instanceof ViewGroup && !((ViewGroup) root).getClipChildren()) {
+            ((ViewGroup) root).setClipChildren(true);
+        }
+        if (root.getPaddingLeft() != 0 || root.getPaddingTop() != 0
+            || root.getPaddingRight() != 0 || root.getPaddingBottom() != 0) {
+            root.setPadding(0, 0, 0, 0);
+        }
+        ViewGroup.LayoutParams lp = root.getLayoutParams();
+        if (lp instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams mlp = (ViewGroup.MarginLayoutParams) lp;
+            if (mlp.leftMargin != 0 || mlp.rightMargin != 0
+                || mlp.getMarginStart() != 0 || mlp.getMarginEnd() != 0) {
+                mlp.leftMargin = 0;
+                mlp.rightMargin = 0;
+                mlp.setMarginStart(0);
+                mlp.setMarginEnd(0);
+                root.setLayoutParams(mlp);
             }
         }
     }
